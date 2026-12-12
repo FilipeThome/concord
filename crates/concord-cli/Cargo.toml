@@ -1,0 +1,24 @@
+[package]
+name = "concord-cli"
+description = "Concord: semantic admission control for parallel coding agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "concord"
+path = "src/main.rs"
+
+[dependencies]
+concord-core.workspace = true
+concord-graph.workspace = true
+concord-mcp.workspace = true
+concord-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

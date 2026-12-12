@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+concord-core = { path = "crates/concord-core" }
+concord-graph = { path = "crates/concord-graph" }
+concord-lang-kotlin = { path = "crates/concord-lang-kotlin" }
+concord-lang-java = { path = "crates/concord-lang-java" }
+concord-store = { path = "crates/concord-store" }
+concord-verify = { path = "crates/concord-verify" }
+concord-mcp = { path = "crates/concord-mcp" }
+
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+
+# Parser and grammars are pinned exactly: a grammar bump changes node kinds
+# and therefore contract hashes.
+tree-sitter = "=0.27.2"
+tree-sitter-kotlin-ng = "=1.1.0"
+tree-sitter-java = "=0.23.5"

@@ -1,0 +1,13 @@
+[package]
+name = "concord-lang-java"
+description = "Concord Java adapter: tree-sitter extraction, contract and body hashing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+concord-core.workspace = true
+concord-graph.workspace = true
+tree-sitter.workspace = true
+tree-sitter-java.workspace = true

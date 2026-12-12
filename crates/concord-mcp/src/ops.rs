@@ -1,0 +1,592 @@
+use anyhow::{Context, Result, anyhow, bail};
+use concord_core::{
+    ChangeKind, EdgeKind, GraphView, Intent, Mode, Policy, SymbolKey, SymbolKind, WriteDecl,
+    impact_closure,
+};
+use concord_graph::{
+    ArtifactsAdapter, BytesStore, Graph, LanguageAdapter, flyway_key, flyway_version, git,
+    load_snapshot, prune,
+};
+use concord_lang_java::JavaAdapter;
+use concord_lang_kotlin::KotlinAdapter;
+use concord_store::{
+    Coordinator, DeclareOutcome, ExtendOutcome, GraphStore, LeaseState, SqliteGraphStore,
+    SqliteLeaseStore, Woken,
+};
+use concord_verify::{StagedReport, VerifyReport, VerifyRequest, check_staged, verify};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Adapters in priority order.
+const ADAPTERS: [&dyn LanguageAdapter; 3] = [&KotlinAdapter, &JavaAdapter, &ArtifactsAdapter];
+
+/// Lets `concord-graph` persist through `concord-store` without either crate
+/// depending on the other.
+struct Bridge(SqliteGraphStore);
+
+impl BytesStore for Bridge {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.get(key)?)
+    }
+    fn put(&mut self, key: &str, value: &[u8]) -> Result<()> {
+        Ok(self.0.put(key, value)?)
+    }
+    fn delete(&mut self, key: &str) -> Result<()> {
+        Ok(self.0.delete(key)?)
+    }
+    fn keys(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok(self.0.keys(prefix)?)
+    }
+}
+
+/// Snapshots by tree id: memory first (the long-lived MCP process stays
+/// warm), then the on-disk cache, then a build from git.
+struct Graphs {
+    root: PathBuf,
+    store: Bridge,
+    warm: BTreeMap<String, Arc<Graph>>,
+}
+
+impl Graphs {
+    fn at(&mut self, tree: &str) -> Result<Arc<Graph>> {
+        if let Some(g) = self.warm.get(tree) {
+            return Ok(g.clone());
+        }
+        let g = Arc::new(load_snapshot(&self.root, tree, &ADAPTERS, &mut self.store)?);
+        self.warm.insert(tree.to_string(), g.clone());
+        Ok(g)
+    }
+}
+
+/// An opened repository: policy, lease coordinator and graph cache.
+pub struct Repo {
+    root: PathBuf,
+    policy: Policy,
+    coordinator: Coordinator<SqliteLeaseStore>,
+    graphs: Graphs,
+    /// Revision lookups without a git start per request.
+    resolver: git::Resolver,
+}
+
+/// Result of `index`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct IndexReport {
+    pub commit: String,
+    pub tree: String,
+    pub symbols: usize,
+    pub edges: usize,
+    /// Old snapshots removed from the cache.
+    pub pruned: usize,
+}
+
+/// Input of `extend`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ExtendRequest {
+    pub lease_id: String,
+    #[serde(default)]
+    pub writes: Vec<WriteDecl>,
+    #[serde(default)]
+    pub reads: Vec<String>,
+}
+
+/// Result of `heartbeat`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    pub lease_id: String,
+    pub expires_at: i64,
+}
+
+/// Result of `release`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ReleaseResponse {
+    pub lease_id: String,
+    /// Queued intents granted because this lease went away.
+    pub woken: Vec<Woken>,
+}
+
+/// One lease in `status`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LeaseSummary {
+    pub lease_id: String,
+    pub agent: String,
+    pub description: String,
+    pub state: LeaseState,
+    pub fencing_token: u64,
+    pub expires_at: i64,
+    pub base: String,
+    pub writes: usize,
+    pub reads: usize,
+    pub closure: usize,
+}
+
+/// Result of `status`. Queued intents are re-checked with the policy current
+/// at release time, from the resolution stored when they were declared.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub now: i64,
+    pub active: Vec<LeaseSummary>,
+    pub queued: Vec<LeaseSummary>,
+}
+
+/// What a `query` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryKind {
+    /// Symbols a pattern matches.
+    Resolve,
+    /// Direct dependants.
+    Callers,
+    /// Direct dependencies.
+    Callees,
+    /// Impact closure, with paths and confidence.
+    Closure,
+    /// Who holds the symbol, and why.
+    Holders,
+}
+
+/// Input of `query`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QueryRequest {
+    pub kind: QueryKind,
+    /// Symbol pattern, as in an intent.
+    pub symbol: String,
+    /// Revision to answer at; defaults to `HEAD`.
+    #[serde(default)]
+    pub rev: Option<String>,
+    /// Hop limit for `closure`; defaults to the policy's.
+    #[serde(default)]
+    pub hops: Option<usize>,
+}
+
+/// One row of a query answer.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct QueryRow {
+    pub symbol: SymbolKey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SymbolKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    /// The matched symbol this row relates to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub of: Option<SymbolKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge: Option<EdgeKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    /// Rendered dependency path, for `closure`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// For `holders`: the lease, its agent and mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// Result of `query`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QueryResponse {
+    pub commit: String,
+    /// Symbols the pattern matched.
+    pub matched: Vec<SymbolKey>,
+    pub rows: Vec<QueryRow>,
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+impl Repo {
+    /// Opens the repository containing `dir`.
+    ///
+    /// State lives in `.concord/` next to the repository's shared `.git`
+    /// directory, so agents in different work trees of one repository share
+    /// one lease table. `CONCORD_DIR` overrides the location.
+    pub fn open(dir: &Path) -> Result<Repo> {
+        git::check_version()?;
+        let root = git::repo_root(dir)?;
+        let state = match std::env::var_os("CONCORD_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => {
+                let common = git::common_dir(&root)?;
+                match common.parent() {
+                    Some(main) if common.file_name().is_some_and(|n| n == ".git") => {
+                        main.join(".concord")
+                    }
+                    _ => common.join("concord"),
+                }
+            }
+        };
+        let policy = load_policy(&root)?;
+        Ok(Repo {
+            coordinator: Coordinator::new(SqliteLeaseStore::open(&state.join("leases.db"))?),
+            graphs: Graphs {
+                root: root.clone(),
+                store: Bridge(SqliteGraphStore::open(&state.join("graph.db"))?),
+                warm: BTreeMap::new(),
+            },
+            resolver: git::Resolver::new(&root)?,
+            root,
+            policy,
+        })
+    }
+
+    /// Policy from the committed `concord.toml` (see `load_policy`).
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    fn graph_at_rev(&mut self, rev: &str) -> Result<(String, String, Arc<Graph>)> {
+        let (commit, tree) = self.resolver.commit_and_tree(rev)?;
+        let graph = self.graphs.at(&tree)?;
+        Ok((commit, tree, graph))
+    }
+
+    /// Builds or updates the graph for a revision (default `HEAD`) and prunes
+    /// snapshots no lease refers to.
+    pub fn index(&mut self, rev: Option<&str>) -> Result<IndexReport> {
+        let (commit, tree, graph) = self.graph_at_rev(rev.unwrap_or("HEAD"))?;
+        let mut keep = self.coordinator.referenced_trees()?;
+        keep.push(tree.clone());
+        let pruned = prune(&mut self.graphs.store, &keep)?;
+        Ok(IndexReport {
+            commit,
+            tree,
+            symbols: graph.index.len(),
+            edges: graph.edge_count(),
+            pruned,
+        })
+    }
+
+    /// Submits an intent, resolved against the snapshot of its base commit.
+    pub fn declare(&mut self, intent: &Intent) -> Result<DeclareOutcome> {
+        if intent.agent.trim().is_empty() {
+            bail!("intent.agent must not be empty");
+        }
+        let (_, tree, graph) = self.graph_at_rev(&intent.base)?;
+        let mut intent = intent.clone();
+        add_derived_writes(&mut intent.writes)?;
+        Ok(self
+            .coordinator
+            .declare(&intent, &tree, &*graph, &self.policy, now())?)
+    }
+
+    /// Adds symbols to an active intent; the verdict covers the delta only.
+    pub fn extend(&mut self, req: &ExtendRequest) -> Result<ExtendOutcome> {
+        let lease = self.coordinator.lease(&req.lease_id, now())?;
+        let graph = self.graphs.at(&lease.tree)?;
+        let mut writes = req.writes.clone();
+        add_derived_writes(&mut writes)?;
+        Ok(self.coordinator.extend(
+            &req.lease_id,
+            &writes,
+            &req.reads,
+            &*graph,
+            &self.policy,
+            now(),
+        )?)
+    }
+
+    /// Renews a lease.
+    pub fn heartbeat(
+        &mut self,
+        lease_id: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<HeartbeatResponse> {
+        let expires_at = self
+            .coordinator
+            .heartbeat(lease_id, ttl_seconds, &self.policy, now())?;
+        Ok(HeartbeatResponse {
+            lease_id: lease_id.to_string(),
+            expires_at,
+        })
+    }
+
+    /// Ends an intent, merged or abandoned.
+    pub fn release(&mut self, lease_id: &str) -> Result<ReleaseResponse> {
+        let woken = self.coordinator.release(lease_id, &self.policy, now())?;
+        Ok(ReleaseResponse {
+            lease_id: lease_id.to_string(),
+            woken,
+        })
+    }
+
+    /// Merge-time validation. An empty target means the policy's default.
+    pub fn verify(&mut self, req: &VerifyRequest) -> Result<VerifyReport> {
+        let mut req = req.clone();
+        if req.target.is_empty() {
+            req.target = self.policy.verify.target.clone();
+        }
+        let graphs = &mut self.graphs;
+        verify(
+            &self.root,
+            &req,
+            &mut |tree| graphs.at(tree),
+            &mut self.coordinator,
+            now(),
+        )
+    }
+
+    /// Active leases and the queue.
+    pub fn status(&mut self) -> Result<StatusResponse> {
+        let t = now();
+        let mut out = StatusResponse {
+            now: t,
+            active: Vec::new(),
+            queued: Vec::new(),
+        };
+        for l in self.coordinator.status(&self.policy, t)? {
+            let summary = LeaseSummary {
+                lease_id: l.lease_id,
+                agent: l.agent,
+                description: l.intent.description,
+                state: l.state,
+                fencing_token: l.fencing_token,
+                expires_at: l.expires_at,
+                base: l.intent.base,
+                writes: l.resolved.writes.len(),
+                reads: l.resolved.reads.len(),
+                closure: l.resolved.closure.len(),
+            };
+            if summary.state == LeaseState::Queued {
+                out.queued.push(summary)
+            } else {
+                out.active.push(summary)
+            }
+        }
+        Ok(out)
+    }
+
+    /// Explains the graph: what a pattern matches, callers, callees, impact
+    /// closure, or who holds a symbol.
+    pub fn query(&mut self, req: &QueryRequest) -> Result<QueryResponse> {
+        let (commit, _, graph) = self.graph_at_rev(req.rev.as_deref().unwrap_or("HEAD"))?;
+        let matched = graph.resolve(&req.symbol);
+        let describe = |key: &str| -> QueryRow {
+            let s = graph.index.get(key);
+            QueryRow {
+                symbol: key.to_string(),
+                kind: s.map(|s| s.sym.kind),
+                file: s.map(|s| s.file.clone()),
+                line: s.map(|s| s.sym.line),
+                of: None,
+                edge: None,
+                confidence: None,
+                path: None,
+                lease_id: None,
+                agent: None,
+                mode: None,
+                why: None,
+            }
+        };
+        let mut rows = Vec::new();
+        match req.kind {
+            QueryKind::Resolve => rows.extend(matched.iter().map(|k| describe(k))),
+            QueryKind::Callers | QueryKind::Callees => {
+                for m in &matched {
+                    let adjacent = if req.kind == QueryKind::Callers {
+                        graph.dependents_of(m)
+                    } else {
+                        graph.dependencies_of(m)
+                    };
+                    for (other, edge, confidence) in adjacent {
+                        rows.push(QueryRow {
+                            of: Some(m.clone()),
+                            edge: Some(edge),
+                            confidence: Some(confidence),
+                            ..describe(&other)
+                        });
+                    }
+                }
+            }
+            QueryKind::Closure => {
+                let hops = req.hops.unwrap_or(self.policy.max_hops);
+                for (key, entry) in
+                    impact_closure(&*graph, &matched, hops, self.policy.min_confidence)
+                {
+                    rows.push(QueryRow {
+                        of: Some(entry.origin.clone()),
+                        confidence: Some(entry.confidence),
+                        path: Some(entry.path.render()),
+                        ..describe(&key)
+                    });
+                }
+            }
+            QueryKind::Holders => {
+                // A literal key (a symbol being added) has no graph entry.
+                let mut keys: BTreeSet<SymbolKey> = matched.iter().cloned().collect();
+                keys.insert(req.symbol.clone());
+                let t = now();
+                let descriptions: BTreeMap<String, String> = self
+                    .coordinator
+                    .status(&self.policy, t)?
+                    .into_iter()
+                    .map(|l| (l.lease_id, l.intent.description))
+                    .collect();
+                for row in self.coordinator.holders(&keys, t)? {
+                    let why = match (&row.origin, &row.path) {
+                        (Some(origin), Some(path)) => {
+                            format!("in the impact closure of {origin}: {}", path.render())
+                        }
+                        _ => descriptions.get(&row.lease_id).cloned().unwrap_or_default(),
+                    };
+                    rows.push(QueryRow {
+                        confidence: Some(row.confidence),
+                        lease_id: Some(row.lease_id.clone()),
+                        agent: Some(row.agent.clone()),
+                        mode: Some(row.mode),
+                        why: Some(why),
+                        ..describe(&row.symbol)
+                    });
+                }
+            }
+        }
+        Ok(QueryResponse {
+            commit,
+            matched,
+            rows,
+        })
+    }
+
+    /// Commit-hook check of the staged changes against a lease.
+    pub fn pre_commit(&mut self, lease: Option<&str>, token: Option<u64>) -> Result<StagedReport> {
+        let head = match git::resolve_commit(&self.root, "HEAD") {
+            Ok(commit) => self.graphs.at(&git::tree_of(&self.root, &commit)?)?,
+            // First commit of a repository: everything is new.
+            Err(_) => Arc::new(concord_graph::assemble("", &[])),
+        };
+        let staged = self.graphs.at(&git::staged_tree(&self.root)?)?;
+        check_staged(
+            &head,
+            &staged,
+            lease.map(|l| (l, token)),
+            &mut self.coordinator,
+            &self.policy,
+            now(),
+        )
+    }
+
+    /// Repository root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+/// Git config key naming the ref that `concord.toml` is read from.
+const POLICY_REF_KEY: &str = "concord.policyRef";
+
+/// Loads the policy from a committed `concord.toml`.
+///
+/// Every agent must work under the same thresholds, so the file is read from
+/// one shared ref, never from an uncommitted edit and never from whichever
+/// branch an agent has checked out. The ref is `CONCORD_POLICY_REF`, or the
+/// git config key `concord.policyRef`, or `main`, `master` or `origin/HEAD`,
+/// whichever exists first. In a repository with none of these, the branch
+/// checked out at the first call is recorded in `concord.policyRef`, which
+/// all work trees share. Only a repository without commits reads the
+/// work-tree file.
+fn load_policy(root: &Path) -> Result<Policy> {
+    let resolves = |r: &str| git::resolve_commit(root, r).is_ok();
+    let named = |source: &str, r: String| -> Result<Option<String>> {
+        git::resolve_commit(root, &r).with_context(|| format!("{source}={r}"))?;
+        Ok(Some(r))
+    };
+    let from_env = std::env::var("CONCORD_POLICY_REF")
+        .ok()
+        .filter(|r| !r.is_empty());
+    let policy_ref = if let Some(r) = from_env {
+        named("CONCORD_POLICY_REF", r)?
+    } else if let Some(r) = git::config_get(root, POLICY_REF_KEY)?.filter(|r| !r.is_empty()) {
+        named(POLICY_REF_KEY, r)?
+    } else if let Some(r) = ["main", "master", "origin/HEAD"]
+        .into_iter()
+        .find(|r| resolves(r))
+    {
+        Some(r.to_string())
+    } else if !resolves("HEAD") {
+        None
+    } else if let Some(branch) = git::current_branch(root)? {
+        git::config_set(root, POLICY_REF_KEY, &branch)?;
+        eprintln!(
+            "concord: no main or master branch; policy will be read from `{branch}` \
+             (git config {POLICY_REF_KEY})"
+        );
+        Some(branch)
+    } else {
+        bail!(
+            "cannot tell which branch holds the policy: \
+             run `git config {POLICY_REF_KEY} <branch>` or set CONCORD_POLICY_REF"
+        );
+    };
+    let (text, origin) = match policy_ref {
+        Some(r) => (
+            git::show_file(root, &r, "concord.toml")?,
+            format!("concord.toml at {r}"),
+        ),
+        None => {
+            let path = root.join("concord.toml");
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => Some(t),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e).with_context(|| path.display().to_string()),
+            };
+            (text, path.display().to_string())
+        }
+    };
+    match text {
+        Some(t) => Policy::from_toml(&t).with_context(|| origin),
+        None => Ok(Policy::default()),
+    }
+}
+
+/// Adds the writes implied by a new file's path. A new Flyway migration file
+/// also adds its version in its directory, so two agents adding `V2__a.sql`
+/// and `V2__b.sql` to one directory meet on `flyway:2@<dir>` even though the
+/// paths differ. The same version in another directory is another history.
+fn add_derived_writes(writes: &mut Vec<WriteDecl>) -> Result<()> {
+    let mut derived = Vec::new();
+    for w in writes.iter().filter(|w| w.change == ChangeKind::Add) {
+        if w.symbol.starts_with("flyway:") && !w.symbol.contains('@') {
+            bail!(
+                "`{}` does not say which directory: declare the migration file, or `{}@<directory>`",
+                w.symbol,
+                w.symbol
+            );
+        }
+        let path = w
+            .symbol
+            .strip_prefix("file:")
+            .unwrap_or(&w.symbol)
+            .replace('\\', "/");
+        if let Some(version) = flyway_version(&path) {
+            derived.push(flyway_key(&path, &version));
+        }
+    }
+    for symbol in derived {
+        if !writes.iter().any(|w| w.symbol == symbol) {
+            writes.push(WriteDecl {
+                symbol,
+                change: ChangeKind::Add,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Parses a fencing token from an environment variable or flag value.
+pub fn parse_token(text: &str) -> Result<u64> {
+    text.trim()
+        .parse()
+        .map_err(|_| anyhow!("fencing token `{text}` is not a number"))
+}
