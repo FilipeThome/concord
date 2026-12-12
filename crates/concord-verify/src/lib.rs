@@ -513,9 +513,12 @@ fn duplicate_migrations(target: &Graph, merged: &Graph, out: &mut Vec<SemanticCo
 }
 
 /// Test classes to run: tests that reach a changed symbol directly, or a
-/// contract change through the impact closure, in the base or merged graph.
+/// contract change through the impact closure, in the base or merged graph
+/// (`graphs`, the merged one last). Only tests that exist after the merge are
+/// returned: one the branch deleted cannot be run.
 fn select_tests(all: &[&SymbolChange], graphs: &[&Graph], policy: &Policy) -> Vec<String> {
     let mut tests = BTreeSet::new();
+    let merged = graphs.last().copied();
     for g in graphs {
         let present = |k: &&SymbolKey| g.index.contains(k);
         let changed: Vec<&SymbolKey> = all
@@ -543,6 +546,7 @@ fn select_tests(all: &[&SymbolChange], graphs: &[&Graph], policy: &Policy) -> Ve
                 .index
                 .get(&k)
                 .filter(|s| s.sym.is_test && s.sym.kind != SymbolKind::File)
+                .filter(|_| merged.is_some_and(|m| m.index.contains(&k)))
             else {
                 continue;
             };
@@ -706,8 +710,12 @@ pub fn verify<S: LeaseStore>(
 
 /// Commit-hook check: staged changes against the presented lease.
 ///
-/// `head` and `staged` are the graphs of `HEAD` and of the index. Undeclared
-/// writes fail only under strict policy; a fencing error always fails.
+/// `head` and `staged` are the graphs of `HEAD` and of the index. The audit
+/// compares the two directly: `before` is `HEAD`, the state the index was
+/// derived from, and `after` is what the commit will contain. No merge base
+/// is involved; the comparison with the target branch is `verify`'s job.
+/// Undeclared writes fail only under strict policy; a fencing error always
+/// fails.
 pub fn check_staged<S: LeaseStore>(
     head: &Graph,
     staged: &Graph,

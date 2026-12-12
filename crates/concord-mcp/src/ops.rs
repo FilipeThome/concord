@@ -425,8 +425,11 @@ impl Repo {
             }
             QueryKind::Holders => {
                 // A literal key (a symbol being added) has no graph entry.
+                // A pattern that matched is not a key and is not looked up.
                 let mut keys: BTreeSet<SymbolKey> = matched.iter().cloned().collect();
-                keys.insert(req.symbol.clone());
+                if keys.is_empty() {
+                    keys.insert(req.symbol.clone());
+                }
                 let t = now();
                 let descriptions: BTreeMap<String, String> = self
                     .coordinator
@@ -517,12 +520,7 @@ fn load_policy(root: &Path) -> Result<Policy> {
     } else if !resolves("HEAD") {
         None
     } else if let Some(branch) = git::current_branch(root)? {
-        git::config_set(root, POLICY_REF_KEY, &branch)?;
-        eprintln!(
-            "concord: no main or master branch; policy will be read from `{branch}` \
-             (git config {POLICY_REF_KEY})"
-        );
-        Some(branch)
+        Some(pin_policy_ref(root, &branch)?)
     } else {
         bail!(
             "cannot tell which branch holds the policy: \
@@ -548,6 +546,50 @@ fn load_policy(root: &Path) -> Result<Policy> {
         Some(t) => Policy::from_toml(&t).with_context(|| origin),
         None => Ok(Policy::default()),
     }
+}
+
+/// Records `branch` as the policy ref unless another process got there
+/// first, and returns the ref that is recorded. Two agents starting at once
+/// on different branches must end up with one answer, so the read and the
+/// write happen under a lock file in the shared git directory.
+fn pin_policy_ref(root: &Path, branch: &str) -> Result<String> {
+    let lock = git::common_dir(root)?.join("concord-policy.lock");
+    let mut held = false;
+    for _ in 0..100 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(_) => {
+                held = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e).with_context(|| lock.display().to_string()),
+        }
+    }
+    if !held {
+        bail!(
+            "{} is held by another process; remove it if that process is gone",
+            lock.display()
+        );
+    }
+    let pinned = (|| -> Result<String> {
+        if let Some(r) = git::config_get(root, POLICY_REF_KEY)?.filter(|r| !r.is_empty()) {
+            return Ok(r);
+        }
+        git::config_set(root, POLICY_REF_KEY, branch)?;
+        eprintln!(
+            "concord: no main or master branch; policy will be read from `{branch}` \
+             (git config {POLICY_REF_KEY})"
+        );
+        Ok(branch.to_string())
+    })();
+    let _ = std::fs::remove_file(&lock);
+    pinned
 }
 
 /// Adds the writes implied by a new file's path. A new Flyway migration file

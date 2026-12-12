@@ -8,6 +8,9 @@ pub struct Weights {
     pub contract_read: f64,
     pub contract_closure: f64,
     pub delete_rename_reference: f64,
+    /// Advisory rule: one changes a contract, the other reads a symbol in
+    /// its impact closure. The default never reaches the block threshold.
+    pub closure_read: f64,
 }
 
 impl Default for Weights {
@@ -17,6 +20,7 @@ impl Default for Weights {
             contract_read: 1.0,
             contract_closure: 0.9,
             delete_rename_reference: 1.0,
+            closure_read: 0.4,
         }
     }
 }
@@ -144,6 +148,7 @@ impl Policy {
                 "weights.delete_rename_reference",
                 p.weights.delete_rename_reference,
             ),
+            ("weights.closure_read", p.weights.closure_read),
         ] {
             if !(w.is_finite() && w >= 0.0) {
                 return Err(PolicyError::Invalid(format!(

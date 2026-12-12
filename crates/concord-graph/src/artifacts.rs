@@ -42,12 +42,80 @@ fn quoted(s: &str) -> Option<(&str, &str)> {
     Some((&rest[..end], &rest[end + 1..]))
 }
 
-/// Gradle (Kotlin or Groovy DSL): `implementation("g:a:v")`, `api 'g:a:v'`,
-/// `id("plugin") version "v"`.
+/// Every quoted string in `s`, each with the text that precedes it.
+fn all_quoted(mut s: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    while let Some(start) = s.find(['"', '\'']) {
+        let before = &s[..start];
+        let Some((value, after)) = quoted(&s[start..]) else {
+            break;
+        };
+        out.push((before, value));
+        s = after;
+    }
+    out
+}
+
+/// One part of a coordinate: a group, an artifact or a classifier.
+fn coordinate_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// `group:artifact[:version[:classifier]]`. The version may be empty, a
+/// number, a range or a `$variable`, but holds no space or slash.
+fn coordinate(value: &str) -> Option<(String, &str)> {
+    let parts: Vec<&str> = value.split(':').collect();
+    let ok = (2..=4).contains(&parts.len())
+        && coordinate_part(parts[0])
+        && coordinate_part(parts[1])
+        && parts.get(2).is_none_or(|v| !v.contains([' ', '\t', '/']))
+        && parts.get(3).is_none_or(|c| coordinate_part(c));
+    ok.then(|| {
+        (
+            format!("{}:{}", parts[0], parts[1]),
+            parts.get(2).copied().unwrap_or(""),
+        )
+    })
+}
+
+/// A version catalog accessor after `prefix`: `libs.spring.web` in
+/// `implementation(libs.spring.web)`.
+fn catalog_alias(s: &str) -> Option<&str> {
+    let start = s.find("libs.")?;
+    if s[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return None;
+    }
+    let alias = &s[start..];
+    let end = alias
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+        .unwrap_or(alias.len());
+    let alias = alias[..end].trim_end_matches('.');
+    (alias.len() > "libs.".len()).then_some(alias)
+}
+
+/// Gradle (Kotlin or Groovy DSL). Recognised on a line that starts with a
+/// configuration or plugin call:
+///
+/// - `implementation("g:a:v")`, `api 'g:a:v'`, and every further coordinate
+///   on the line, also inside `platform(...)` and `enforcedPlatform(...)`;
+/// - `id("plugin") version "v"` and `kotlin("jvm") version "v"`;
+/// - `implementation(kotlin("stdlib"))`, the Kotlin shorthand for
+///   `org.jetbrains.kotlin:kotlin-stdlib`;
+/// - `implementation(libs.some.alias)` and `alias(libs.plugins.x)`, keyed by
+///   the version catalog alias (`gradle:catalog:libs.some.alias`).
+///
+/// The same library declared once by coordinate and once through a catalog
+/// alias gives two symbols: resolving the alias needs the catalog file.
 fn gradle(text: &str) -> Vec<Symbol> {
     let mut out = Vec::new();
     for (i, raw) in text.lines().enumerate() {
-        let line = raw.trim();
+        let (line, n) = (raw.trim(), i + 1);
         let config: String = line
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric())
@@ -55,33 +123,40 @@ fn gradle(text: &str) -> Vec<Symbol> {
         if config.is_empty() || line.starts_with("//") {
             continue;
         }
-        let Some((value, after)) = quoted(&line[config.len()..]) else {
-            continue;
-        };
-        if config == "id" {
-            let version = after
-                .split_once("version")
+        let rest = &line[config.len()..];
+        let strings = all_quoted(rest);
+        let version_after = |marker: &str| {
+            rest.split_once(marker)
                 .and_then(|(_, v)| quoted(v))
-                .map_or("", |(v, _)| v);
-            out.push(dependency(
-                "gradle",
-                &format!("plugin:{value}"),
-                &[version],
-                i + 1,
-            ));
-            continue;
+                .map_or("", |(v, _)| v)
+        };
+        match (config.as_str(), strings.first()) {
+            ("id", Some((_, value))) => {
+                let key = format!("plugin:{value}");
+                out.push(dependency("gradle", &key, &[version_after("version")], n));
+                continue;
+            }
+            ("kotlin", Some((_, value))) if coordinate_part(value) => {
+                let key = format!("plugin:org.jetbrains.kotlin.{value}");
+                out.push(dependency("gradle", &key, &[version_after("version")], n));
+                continue;
+            }
+            _ => {}
         }
-        let parts: Vec<&str> = value.split(':').collect();
-        let plausible = (2..=4).contains(&parts.len())
-            && !value.contains(char::is_whitespace)
-            && !value.contains('/');
-        if plausible && !parts[0].is_empty() && !parts[1].is_empty() {
-            let version = parts.get(2).copied().unwrap_or("");
+        for (before, value) in &strings {
+            if before.trim_end().ends_with("kotlin(") && coordinate_part(value) {
+                let key = format!("org.jetbrains.kotlin:kotlin-{value}");
+                out.push(dependency("gradle", &key, &[&config, ""], n));
+            } else if let Some((key, version)) = coordinate(value) {
+                out.push(dependency("gradle", &key, &[&config, version], n));
+            }
+        }
+        if let Some(alias) = catalog_alias(rest) {
             out.push(dependency(
                 "gradle",
-                &format!("{}:{}", parts[0], parts[1]),
-                &[&config, version],
-                i + 1,
+                &format!("catalog:{alias}"),
+                &[&config],
+                n,
             ));
         }
     }
@@ -135,7 +210,8 @@ impl LanguageAdapter for ArtifactsAdapter {
     }
 
     fn version(&self) -> u32 {
-        1
+        // 2: several coordinates per line, Kotlin shorthands, catalog aliases.
+        2
     }
 
     fn handles(&self, path: &str) -> bool {
@@ -194,6 +270,7 @@ dependencies {
         assert_eq!(
             keys(&s),
             [
+                "gradle:plugin:org.jetbrains.kotlin.jvm",
                 "gradle:plugin:org.springframework.boot",
                 "gradle:org.springframework.boot:spring-boot-starter-web",
                 "gradle:com.fasterxml.jackson.core:jackson-databind",
@@ -201,8 +278,46 @@ dependencies {
             ]
         );
         let bumped = gradle(&text.replace("2.17.0", "2.18.0"));
-        assert_ne!(s[2].contract_hash, bumped[2].contract_hash);
-        assert_eq!(s[1].contract_hash, bumped[1].contract_hash);
+        assert_ne!(s[3].contract_hash, bumped[3].contract_hash);
+        assert_eq!(s[2].contract_hash, bumped[2].contract_hash);
+    }
+
+    #[test]
+    fn gradle_declaration_styles() {
+        let text = r#"
+plugins {
+    kotlin("jvm") version "2.0.0"
+    alias(libs.plugins.spring.boot)
+}
+dependencies {
+    implementation(platform("org.springframework.boot:spring-boot-dependencies:3.3.0"))
+    implementation("a.b:first:1") { exclude("c.d:second") }
+    implementation(kotlin("stdlib"))
+    implementation(libs.jackson.databind)
+    runtimeOnly("org.x:native:1.0:linux")
+    implementation("too:many:parts:in:here")
+    implementation("not a coordinate: at all")
+    implementation("http://example.com:8080/x")
+    val mylibs.thing = 1
+}
+"#;
+        let s = gradle(text);
+        assert_eq!(
+            keys(&s),
+            [
+                "gradle:plugin:org.jetbrains.kotlin.jvm",
+                "gradle:catalog:libs.plugins.spring.boot",
+                "gradle:org.springframework.boot:spring-boot-dependencies",
+                "gradle:a.b:first",
+                "gradle:c.d:second",
+                "gradle:org.jetbrains.kotlin:kotlin-stdlib",
+                "gradle:catalog:libs.jackson.databind",
+                "gradle:org.x:native",
+            ]
+        );
+        // The plugin version is part of its contract.
+        let bumped = gradle(&text.replace("2.0.0", "2.1.0"));
+        assert_ne!(s[0].contract_hash, bumped[0].contract_hash);
     }
 
     #[test]

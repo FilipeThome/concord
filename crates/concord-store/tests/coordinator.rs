@@ -294,6 +294,39 @@ fn expiry_frees_symbols_wakes_the_queue_and_is_final() {
     ));
 }
 
+/// Upgrading a write that is already held from `body` to `contract` brings
+/// its impact closure into the check: the caller another agent is editing.
+#[test]
+fn upgrading_a_held_write_checks_its_closure() {
+    let mut c = coordinator();
+    let declare = |c: &mut Coordinator<SqliteLeaseStore>, i: Intent| {
+        c.declare(&i, "t", &Shop, &P(), 0)
+            .unwrap()
+            .lease_id
+            .unwrap()
+    };
+    let a = declare(&mut c, intent("A", &[(CHARGE, ChangeKind::Body)], &[]));
+    declare(&mut c, intent("B", &[(PAY, ChangeKind::Body)], &[]));
+    let upgrade = [WriteDecl {
+        symbol: CHARGE.into(),
+        change: ChangeKind::Contract,
+    }];
+    let out = c.extend(&a, &upgrade, &[], &Shop, &P(), 1).unwrap();
+    let Verdict::Block { conflicts, .. } = out.verdict else {
+        panic!("expected a block");
+    };
+    assert_eq!(conflicts[0].rule, Rule::ContractClosure);
+    assert_eq!(
+        (conflicts[0].symbol.as_str(), conflicts[0].agent.as_str()),
+        (PAY, "B")
+    );
+    // Blocked: the lease still holds the body write only.
+    assert_eq!(
+        c.lease(&a, 1).unwrap().resolved.writes[CHARGE],
+        ChangeKind::Body
+    );
+}
+
 #[test]
 fn extend_checks_only_the_delta_and_keeps_the_token() {
     let mut c = coordinator();

@@ -6,7 +6,8 @@ use crate::policy::Policy;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
-/// The four conflict rules.
+/// The conflict rules: the four of the design, which block, and one advisory
+/// rule for readers inside an impact closure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rule {
@@ -18,6 +19,10 @@ pub enum Rule {
     ContractClosure,
     /// One deletes or renames a symbol the other references.
     DeleteRenameReference,
+    /// One changes a contract, the other reads a symbol in its impact
+    /// closure. The symbol read keeps its own contract unless its owner has to
+    /// change it to adapt, so this warns by default and does not block.
+    ClosureRead,
 }
 
 /// One conflict between the new intent and an active lease.
@@ -148,8 +153,9 @@ pub fn plan(
     Ok(r)
 }
 
-/// True when two holds on the same symbol conflict under the four rules.
-/// Closure rows carry no change kind.
+/// True when two holds on the same symbol conflict under the four blocking
+/// rules. The advisory `closure_read` rule is not one of them. Closure rows
+/// carry no change kind.
 pub fn modes_conflict(a: (Mode, Option<ChangeKind>), b: (Mode, Option<ChangeKind>)) -> bool {
     let write = |m: Mode| matches!(m, Mode::WriteBody | Mode::WriteContract);
     let contract = |(m, c): (Mode, Option<ChangeKind>)| {
@@ -170,6 +176,15 @@ fn chain(writer: &str, path: &Path, changer: &str, change: &str) -> String {
         s.push_str(&format!(" -> {} -> {sym}", path.edges[i - 1].as_str()));
     }
     s.push_str(&format!(" <- {changer}.{change}"));
+    s
+}
+
+fn closure_read(reader: &str, path: &Path, changer: &str) -> String {
+    let mut s = format!("{reader}.reads({})", path.symbols[0]);
+    for (i, sym) in path.symbols.iter().enumerate().skip(1) {
+        s.push_str(&format!(" -> {} -> {sym}", path.edges[i - 1].as_str()));
+    }
+    s.push_str(&format!(" <- {changer}.contract"));
     s
 }
 
@@ -256,6 +271,22 @@ pub fn decide(r: &ResolvedIntent, leases: &LeaseTable, policy: &Policy, now: i64
                 row.agent.as_str(),
                 row.change.unwrap_or(ChangeKind::Contract),
             );
+            if row.mode == Mode::Closure {
+                let path = row.path.clone().unwrap_or(Path {
+                    symbols: vec![s.clone()],
+                    edges: vec![],
+                });
+                let text = closure_read(me, &path, other);
+                hit(
+                    row,
+                    Rule::ClosureRead,
+                    w.closure_read,
+                    row.confidence,
+                    Some(path),
+                    text,
+                );
+                continue;
+            }
             if row.mode != Mode::WriteContract {
                 continue;
             }
@@ -282,6 +313,18 @@ pub fn decide(r: &ResolvedIntent, leases: &LeaseTable, policy: &Policy, now: i64
     }
     for (s, entry) in &r.closure {
         for row in leases.rows_for(s).iter().filter(live) {
+            if row.mode == Mode::Read {
+                let text = closure_read(&row.agent, &entry.path, me);
+                hit(
+                    row,
+                    Rule::ClosureRead,
+                    w.closure_read,
+                    entry.confidence,
+                    Some(entry.path.clone()),
+                    text,
+                );
+                continue;
+            }
             if !row.is_write() {
                 continue;
             }
@@ -592,6 +635,65 @@ mod tests {
         assert!(
             (impact_closure(&g, &[CHARGE.into()], 1, 0.25)[ROUTE].confidence - 0.3).abs() < 1e-9
         );
+    }
+
+    /// Two origins reach one symbol with the same confidence: the smaller
+    /// origin key wins, whatever order the origins or the edges come in.
+    #[test]
+    fn equal_confidence_ties_are_decided_by_origin_and_path() {
+        let build = |edges: &[(&str, &str, f64)]| {
+            edges
+                .iter()
+                .fold(G::default(), |g, (from, to, c)| g.edge(from, to, *c))
+        };
+        let edges = [(PAY, CHARGE, 0.5), (PAY, REFUND, 0.5), (MAIN, PAY, 1.0)];
+        let reversed: Vec<_> = edges.iter().rev().copied().collect();
+        let mut results = Vec::new();
+        for g in [build(&edges), build(&reversed)] {
+            for origins in [[CHARGE, REFUND], [REFUND, CHARGE]] {
+                let origins: Vec<SymbolKey> = origins.iter().map(|s| s.to_string()).collect();
+                results.push(impact_closure(&g, &origins, 3, 0.0));
+            }
+        }
+        assert!(results.windows(2).all(|w| w[0] == w[1]));
+        let smaller = CHARGE.min(REFUND);
+        assert_eq!(results[0][PAY].origin, smaller);
+        assert_eq!(results[0][MAIN].origin, smaller);
+        assert_eq!(results[0][PAY].confidence, 0.5);
+    }
+
+    /// A reader of a symbol inside another intent's impact closure is told,
+    /// in both orders, and is not blocked.
+    #[test]
+    fn a_read_inside_a_closure_warns_and_does_not_block() {
+        let g = shop();
+        let changer = intent("A", &[(CHARGE, ChangeKind::Contract)], &[]);
+        let reader = intent("B", &[(REFUND, ChangeKind::Body)], &[PAY]);
+        for (held, new) in [(&changer, &reader), (&reader, &changer)] {
+            let Verdict::AdmitWithWarning { reasons } = verdict(&g, held, new) else {
+                panic!("expected a warning");
+            };
+            assert_eq!(reasons.len(), 1);
+            assert_eq!(reasons[0].rule, Rule::ClosureRead);
+            assert_eq!(reasons[0].symbol, PAY);
+            assert!((reasons[0].severity - 0.4 * 0.95).abs() < 1e-9);
+            assert_eq!(
+                reasons[0].explanation,
+                format!("B.reads({PAY}) -> calls -> {CHARGE} <- A.contract")
+            );
+        }
+        // The rule is advisory: it is not a conflict between holds.
+        assert!(!modes_conflict((Mode::Read, None), (Mode::Closure, None)));
+        // A weight of zero turns it off; a body change never triggers it.
+        let mut quiet = Policy::default();
+        quiet.weights.closure_read = 0.0;
+        let table = granted(&g, &changer, 1);
+        assert_eq!(
+            admit(&reader, &g, &table, &quiet, 0).unwrap(),
+            Verdict::Admit
+        );
+        let body = intent("A", &[(CHARGE, ChangeKind::Body)], &[]);
+        assert_eq!(verdict(&g, &body, &reader), Verdict::Admit);
     }
 
     #[test]

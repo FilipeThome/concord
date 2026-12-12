@@ -52,6 +52,8 @@ Use `query` with `kind: "resolve"` to see what a pattern matches, `callers` or `
 - **Queued intents** are re-checked when a lease is released, using the resolution stored when they were declared and the policy current at release time.
 - **Policy is committed.** Admission reads `concord.toml` from one shared ref: `CONCORD_POLICY_REF`, or the git config key `concord.policyRef`, or `main`, `master` or `origin/HEAD`, whichever exists first. In a repository with none of these, the branch checked out at the first Concord call is recorded in `concord.policyRef` (all work trees share it). An uncommitted edit, or a commit on an agent's own branch, changes nothing. `verify` reads the policy from the target branch, never from the branch under verification.
 - **Migrations.** Each directory of migrations is a history of its own. Adding `db/migration/V12__x.sql` also claims `flyway:12@db/migration`, so two agents adding the same version to one directory are blocked even when the file names differ, and the same version in another vendor or service directory is free. `V2`, `V02` and `V2_0` are the same version. Declare a new migration by its file path; `flyway:12` without a directory is refused for a new version and matches every directory for an existing one. `verify` reports a `duplicate_migration` when a merge would leave two files with one version in one directory.
+- **Build files.** Gradle dependencies are read line by line: coordinates in quotes (also inside `platform(...)`), `id(...)` and `kotlin(...)` plugins, `kotlin("stdlib")`, and version catalog accessors (`libs.x.y`, keyed `gradle:catalog:libs.x.y`). A library declared by coordinate in one file and through a catalog alias in another is two symbols.
+- **Readers inside a closure.** When another agent changes a contract and you read a symbol that depends on it, you get `admit_with_warning` with rule `closure_read`: the symbol you read may have to change to adapt. It does not block.
 - **Shared names.** When two files declare the same build dependency, or two modules the same class name, declare the file you edit, not the shared key: every file that gains or changes the declaration needs its own grant, as strong as the change.
 - **Deletes, renames and moves.** `contract` on a symbol does not cover deleting or renaming it; declare `delete` or `rename`, or hold its class or file with `contract`. A file that goes away needs `delete` or `rename` on the file. A renamed symbol that lands in another file needs a grant on that file too. Renaming a class whose file is renamed with it (always the case in Java) needs the old file declared `rename` or `delete` and the new file `add`.
 - **Modes, links and submodules.** A mode change, a symbolic link and a submodule pointer are changes of their `file:` symbol and are audited like any file. Links and submodules are never parsed as source. With clean/smudge filters, what is committed is what counts.
@@ -86,6 +88,7 @@ write_write = 1.0
 contract_read = 1.0
 contract_closure = 0.9
 delete_rename_reference = 1.0
+closure_read = 0.4        # advisory: a read inside another intent's impact closure
 
 [verify]
 target = "main"

@@ -1068,6 +1068,43 @@ fn mergiraf_resolves_a_conflict_that_is_only_textual() {
     assert!(!merged.contains("<<<<<<<"), "{merged}");
 }
 
+/// A pattern is not a key: `holders` looks up what it matches. Tests the
+/// branch deleted are not offered to the runner.
+#[test]
+fn holders_by_pattern_and_tests_that_still_exist() {
+    let repo = Repo::new();
+    repo.admitted(json!({"agent": "A", "writes": [write("OrderService#charge", "body")]}));
+    let holders = repo.ok(&["query", "holders", "OrderService#*"]);
+    let rows = holders["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{holders:#}");
+    assert_eq!(
+        (&rows[0]["symbol"], &rows[0]["agent"]),
+        (&json!(CHARGE), &json!("A"))
+    );
+
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.edit(
+        "src/main/kotlin/com/shop/OrderService.kt",
+        "return gateway.authorize(amount)",
+        "val receipt = gateway.authorize(amount)\n        return receipt",
+    );
+    repo.commit("body change");
+    repo.git(&["checkout", "-q", "main"]);
+    let report = repo.ok(&["verify", "--branch", "feature"]);
+    assert_eq!(report["tests"], json!(["com.shop.OrderServiceTest"]));
+
+    repo.git(&["checkout", "-q", "feature"]);
+    std::fs::remove_file(
+        repo.dir
+            .join("src/test/kotlin/com/shop/OrderServiceTest.kt"),
+    )
+    .unwrap();
+    repo.commit("the test is gone");
+    repo.git(&["checkout", "-q", "main"]);
+    let report = repo.ok(&["verify", "--branch", "feature"]);
+    assert_eq!(report["tests"], json!([]), "{report:#}");
+}
+
 /// Each directory of migrations is a history of its own.
 #[test]
 fn the_same_migration_version_in_two_directories_does_not_block() {

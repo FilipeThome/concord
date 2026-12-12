@@ -42,6 +42,9 @@ pub fn is_test_path(path: &str) -> bool {
 /// Version of a Flyway versioned migration (`V12__name.sql`, `V1_2__x.sql`),
 /// in the form Flyway compares: no leading zeros in a part and no trailing
 /// zero parts, so `V2`, `V02` and `V2_0` are all version `2`.
+///
+/// As in Flyway, the version ends at the first `__`: `V1__2__x.sql` is
+/// version `1` with the description `2__x`.
 pub fn flyway_version(path: &str) -> Option<String> {
     let name = path.rsplit('/').next()?;
     let stem = name.strip_suffix(".sql")?.strip_prefix('V')?;
