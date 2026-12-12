@@ -1068,6 +1068,74 @@ fn mergiraf_resolves_a_conflict_that_is_only_textual() {
     assert!(!merged.contains("<<<<<<<"), "{merged}");
 }
 
+/// A pattern is not a key: `holders` looks up what it matches. Tests the
+/// branch deleted are not offered to the runner.
+#[test]
+fn holders_by_pattern_and_tests_that_still_exist() {
+    let repo = Repo::new();
+    let (first, _) =
+        repo.admitted(json!({"agent": "A", "writes": [write("OrderService#charge", "body")]}));
+    let holders = repo.ok(&["query", "holders", "OrderService#*"]);
+    let rows = holders["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{holders:#}");
+    assert_eq!(
+        (&rows[0]["symbol"], &rows[0]["agent"]),
+        (&json!(CHARGE), &json!("A"))
+    );
+
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.edit(
+        "src/main/kotlin/com/shop/OrderService.kt",
+        "return gateway.authorize(amount)",
+        "val receipt = gateway.authorize(amount)\n        return receipt",
+    );
+    repo.commit("body change");
+    repo.git(&["checkout", "-q", "main"]);
+    let report = repo.ok(&["verify", "--branch", "feature"]);
+    assert_eq!(report["tests"], json!(["com.shop.OrderServiceTest"]));
+
+    repo.git(&["checkout", "-q", "feature"]);
+    std::fs::remove_file(
+        repo.dir
+            .join("src/test/kotlin/com/shop/OrderServiceTest.kt"),
+    )
+    .unwrap();
+    repo.commit("the test is gone");
+    repo.git(&["checkout", "-q", "main"]);
+    let report = repo.ok(&["verify", "--branch", "feature"]);
+    assert_eq!(report["tests"], json!([]), "{report:#}");
+    assert_eq!(
+        report["removed_tests"],
+        json!(["com.shop.OrderServiceTest"])
+    );
+
+    // Asked to run the tests, verify does not pass a branch that removed
+    // the ones covering its change...
+    let (code, report, _) = repo.concord(&["verify", "--branch", "feature", "--run-tests"]);
+    assert_eq!(code, 2, "{report:#}");
+    let failure = report["failures"][0].as_str().unwrap();
+    assert!(failure.contains("com.shop.OrderServiceTest"), "{report:#}");
+    // ...unless the lease declared the removal.
+    repo.ok(&["release", "--lease", &first]);
+    let (lease, token) = repo.admitted(json!({"agent": "A", "writes": [
+        write("OrderService#charge", "body"),
+        write("file:src/test/kotlin/com/shop/OrderServiceTest.kt", "delete")]}));
+    let report = repo.ok(&[
+        "verify",
+        "--branch",
+        "feature",
+        "--run-tests",
+        "--lease",
+        &lease,
+        "--token",
+        &token,
+    ]);
+    assert_eq!(
+        report["removed_tests"],
+        json!(["com.shop.OrderServiceTest"])
+    );
+}
+
 /// Each directory of migrations is a history of its own.
 #[test]
 fn the_same_migration_version_in_two_directories_does_not_block() {

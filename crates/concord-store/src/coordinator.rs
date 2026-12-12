@@ -305,9 +305,11 @@ impl<S: LeaseStore> Coordinator<S> {
     ///
     /// Accepts only when the lease exists, is active, has not expired at
     /// `now`, and the presented token equals the stored one. It then rejects
-    /// when another lease whose hold conflicts under the four rules holds one
-    /// of `symbols` with a higher token. A later lease that is merely
-    /// compatible (a reader next to a body writer) does not cause rejection.
+    /// when a later lease (one whose token is greater than the presented
+    /// one; tokens are strictly increasing, so never equal) holds one of
+    /// `symbols` in a way that conflicts under the blocking rules. A later
+    /// lease that is merely compatible (a reader next to a body writer) does
+    /// not cause rejection.
     pub fn check_fencing(
         &mut self,
         lease_id: &str,

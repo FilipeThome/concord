@@ -130,6 +130,8 @@ fn default_ttl() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Intent {
     pub agent: String,
+    /// The commit the work starts from. The core does not interpret it: the
+    /// caller resolves it and passes the graph of that commit.
     pub base: String,
     #[serde(default)]
     pub description: String,

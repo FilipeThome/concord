@@ -42,6 +42,9 @@ pub fn is_test_path(path: &str) -> bool {
 /// Version of a Flyway versioned migration (`V12__name.sql`, `V1_2__x.sql`),
 /// in the form Flyway compares: no leading zeros in a part and no trailing
 /// zero parts, so `V2`, `V02` and `V2_0` are all version `2`.
+///
+/// As in Flyway, the version ends at the first `__`: `V1__2__x.sql` is
+/// version `1` with the description `2__x`.
 pub fn flyway_version(path: &str) -> Option<String> {
     let name = path.rsplit('/').next()?;
     let stem = name.strip_suffix(".sql")?.strip_prefix('V')?;
@@ -67,6 +70,9 @@ pub fn flyway_key(path: &str, version: &str) -> String {
     let dir = path.rsplit_once('/').map_or(".", |(d, _)| d);
     format!("flyway:{version}@{dir}")
 }
+
+/// Key recording the adapter versions the cached snapshots were built with.
+const ADAPTERS_KEY: &str = "meta/adapters";
 
 fn snap_key(tree: &str) -> String {
     format!("snap/{SCHEMA_VERSION}/{tree}")
@@ -239,11 +245,25 @@ pub fn load_snapshot(
     adapters: &[&dyn LanguageAdapter],
     store: &mut dyn BytesStore,
 ) -> Result<Graph> {
-    if let Some(bytes) = store.get(&snap_key(tree))? {
-        if let Ok(g) = Graph::from_bytes(&bytes) {
-            touch(store, tree)?;
-            return Ok(g);
+    // A snapshot is built from the facts of every adapter. When an adapter's
+    // version changes, the snapshots built with the old one are dropped:
+    // otherwise two trees would be compared across extractor versions and
+    // every difference between the extractors would look like a change.
+    let signature: String = adapters
+        .iter()
+        .map(|a| format!("{}={};", a.language().0, a.version()))
+        .collect();
+    if store.get(ADAPTERS_KEY)?.as_deref() != Some(signature.as_bytes()) {
+        for key in store.keys("snap/")? {
+            store.delete(&key)?;
         }
+        store.put(ADAPTERS_KEY, signature.as_bytes())?;
+    }
+    if let Some(bytes) = store.get(&snap_key(tree))?
+        && let Ok(g) = Graph::from_bytes(&bytes)
+    {
+        touch(store, tree)?;
+        return Ok(g);
     }
     let listing = git::ls_tree(repo, tree)?;
     let fact_key = |a: &dyn LanguageAdapter, blob: &str| {

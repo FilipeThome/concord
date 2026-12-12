@@ -425,8 +425,11 @@ impl Repo {
             }
             QueryKind::Holders => {
                 // A literal key (a symbol being added) has no graph entry.
+                // A pattern that matched is not a key and is not looked up.
                 let mut keys: BTreeSet<SymbolKey> = matched.iter().cloned().collect();
-                keys.insert(req.symbol.clone());
+                if keys.is_empty() {
+                    keys.insert(req.symbol.clone());
+                }
                 let t = now();
                 let descriptions: BTreeMap<String, String> = self
                     .coordinator
@@ -517,12 +520,7 @@ fn load_policy(root: &Path) -> Result<Policy> {
     } else if !resolves("HEAD") {
         None
     } else if let Some(branch) = git::current_branch(root)? {
-        git::config_set(root, POLICY_REF_KEY, &branch)?;
-        eprintln!(
-            "concord: no main or master branch; policy will be read from `{branch}` \
-             (git config {POLICY_REF_KEY})"
-        );
-        Some(branch)
+        Some(pin_policy_ref(root, &branch, PIN_ATTEMPTS)?)
     } else {
         bail!(
             "cannot tell which branch holds the policy: \
@@ -548,6 +546,56 @@ fn load_policy(root: &Path) -> Result<Policy> {
         Some(t) => Policy::from_toml(&t).with_context(|| origin),
         None => Ok(Policy::default()),
     }
+}
+
+/// Attempts to take the policy lock, 50 ms apart, before giving up.
+const PIN_ATTEMPTS: u32 = 100;
+
+/// Records `branch` as the policy ref unless another process got there
+/// first, and returns the ref that is recorded. Two agents starting at once
+/// on different branches must end up with one answer, so the read and the
+/// write happen under an exclusive lock on a file in the shared git
+/// directory. The lock is the operating system's: it ends with the process
+/// that holds it, however that process ends, so a file left behind or put
+/// there by someone else locks nobody out.
+fn pin_policy_ref(root: &Path, branch: &str, attempts: u32) -> Result<String> {
+    let path = git::common_dir(root)?.join("concord-policy.lock");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| path.display().to_string())?;
+    let mut attempt = 1;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if attempt < attempts => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => bail!(
+                "another concord process is recording the policy branch \
+                 ({} is locked); try again",
+                path.display()
+            ),
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| path.display().to_string());
+            }
+        }
+    }
+    // The lock is released when `file` is dropped, on every return below.
+    if let Some(recorded) = git::config_get(root, POLICY_REF_KEY)?.filter(|r| !r.is_empty()) {
+        git::resolve_commit(root, &recorded)
+            .with_context(|| format!("{POLICY_REF_KEY}={recorded}"))?;
+        return Ok(recorded);
+    }
+    git::config_set(root, POLICY_REF_KEY, branch)?;
+    eprintln!(
+        "concord: no main or master branch; policy will be read from `{branch}` \
+         (git config {POLICY_REF_KEY})"
+    );
+    Ok(branch.to_string())
 }
 
 /// Adds the writes implied by a new file's path. A new Flyway migration file
@@ -589,4 +637,75 @@ pub fn parse_token(text: &str) -> Result<u64> {
     text.trim()
         .parse()
         .map_err(|_| anyhow!("fencing token `{text}` is not a number"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+
+    /// A repository on branch `trunk` with a second branch `feature`.
+    fn repo() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "trunk"]);
+        run_git(dir, &["config", "user.name", "t"]);
+        run_git(dir, &["config", "user.email", "t@example.com"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-q", "--no-verify", "-m", "one"]);
+        run_git(dir, &["branch", "feature"]);
+        tmp
+    }
+
+    #[test]
+    fn the_first_caller_records_the_policy_branch_and_the_next_adopts_it() {
+        let tmp = repo();
+        let dir = tmp.path();
+        assert_eq!(pin_policy_ref(dir, "trunk", 1).unwrap(), "trunk");
+        // A caller on another branch gets the recorded one, not its own.
+        assert_eq!(pin_policy_ref(dir, "feature", 1).unwrap(), "trunk");
+        assert_eq!(
+            git::config_get(dir, POLICY_REF_KEY).unwrap().as_deref(),
+            Some("trunk")
+        );
+        // A recorded ref that does not exist is an error, as it is when
+        // read outside the lock.
+        run_git(dir, &["config", POLICY_REF_KEY, "gone"]);
+        let err = pin_policy_ref(dir, "feature", 1).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("concord.policyRef=gone"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_lock_file_left_behind_is_harmless_and_a_held_lock_is_reported() {
+        let tmp = repo();
+        let dir = tmp.path();
+        let path = git::common_dir(dir).unwrap().join("concord-policy.lock");
+        // Left by a process that was killed, or planted: nobody holds it.
+        std::fs::write(&path, "stale").unwrap();
+        assert_eq!(pin_policy_ref(dir, "trunk", 1).unwrap(), "trunk");
+
+        // Held by a live process: reported, here after one attempt.
+        run_git(dir, &["config", "--unset", POLICY_REF_KEY]);
+        let holder = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        holder.lock().unwrap();
+        let err = pin_policy_ref(dir, "feature", 1).unwrap_err();
+        assert!(err.to_string().contains("is locked"), "{err}");
+        assert_eq!(git::config_get(dir, POLICY_REF_KEY).unwrap(), None);
+        drop(holder);
+        assert_eq!(pin_policy_ref(dir, "feature", 1).unwrap(), "feature");
+    }
 }

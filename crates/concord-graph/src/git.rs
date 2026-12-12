@@ -195,6 +195,9 @@ impl Resolver {
 impl Drop for Resolver {
     fn drop(&mut self) {
         // Closing stdin would end it too; the process holds nothing to lose.
+        // A `Resolver` exists only once `new` has returned one, so `child`
+        // is always a started process here, and `kill` and `wait` return an
+        // error rather than panic when it has already ended.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

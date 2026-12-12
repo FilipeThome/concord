@@ -555,11 +555,12 @@ pub fn extract(text: &str) -> FileFacts {
                     .trim_start_matches("import")
                     .trim_start()
                     .starts_with("static");
-                if is_static && !wildcard {
-                    if let Some((owner, member)) = path.rsplit_once('.') {
-                        alias = Some(member.to_string());
-                        path = format!("{owner}#{member}");
-                    }
+                if is_static
+                    && !wildcard
+                    && let Some((owner, member)) = path.rsplit_once('.')
+                {
+                    alias = Some(member.to_string());
+                    path = format!("{owner}#{member}");
                 }
                 cx.facts.imports.push(Import {
                     path,

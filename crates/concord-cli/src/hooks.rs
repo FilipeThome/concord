@@ -51,13 +51,14 @@ pub fn install(repo: &Path, force: bool) -> Result<Installed> {
     let mut hooks = Vec::new();
     for (name, args) in [("pre-commit", ""), ("pre-push", " \"$@\"")] {
         let path = hooks_dir.join(name);
-        if let Ok(existing) = std::fs::read_to_string(&path) {
-            if !existing.contains(MARKER) && !force {
-                bail!(
-                    "{} exists and was not written by concord; use --force to replace it",
-                    path.display()
-                );
-            }
+        if let Ok(existing) = std::fs::read_to_string(&path)
+            && !existing.contains(MARKER)
+            && !force
+        {
+            bail!(
+                "{} exists and was not written by concord; use --force to replace it",
+                path.display()
+            );
         }
         std::fs::write(
             &path,
