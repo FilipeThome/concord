@@ -40,7 +40,7 @@ pub struct Hit {
     /// `rule weight x confidence`.
     pub severity: f64,
     pub confidence: f64,
-    /// Dependency path, for contract-closure hits.
+    /// Dependency path, for contract-closure and closure-read hits.
     pub path: Option<Path>,
     /// True when the symbol is listed under `hot_symbols`.
     pub hot: bool,
@@ -170,21 +170,13 @@ pub fn modes_conflict(a: (Mode, Option<ChangeKind>), b: (Mode, Option<ChangeKind
     }
 }
 
-fn chain(writer: &str, path: &Path, changer: &str, change: &str) -> String {
-    let mut s = format!("{writer}.writes({})", path.symbols[0]);
+/// `<holder>.<verb>(<symbol>) -> <edge> -> ... <- <changer>.<change>`.
+fn chain(holder: &str, verb: &str, path: &Path, changer: &str, change: &str) -> String {
+    let mut s = format!("{holder}.{verb}({})", path.symbols[0]);
     for (i, sym) in path.symbols.iter().enumerate().skip(1) {
         s.push_str(&format!(" -> {} -> {sym}", path.edges[i - 1].as_str()));
     }
     s.push_str(&format!(" <- {changer}.{change}"));
-    s
-}
-
-fn closure_read(reader: &str, path: &Path, changer: &str) -> String {
-    let mut s = format!("{reader}.reads({})", path.symbols[0]);
-    for (i, sym) in path.symbols.iter().enumerate().skip(1) {
-        s.push_str(&format!(" -> {} -> {sym}", path.edges[i - 1].as_str()));
-    }
-    s.push_str(&format!(" <- {changer}.contract"));
     s
 }
 
@@ -252,7 +244,7 @@ pub fn decide(r: &ResolvedIntent, leases: &LeaseTable, policy: &Policy, now: i64
                         symbols: vec![s.clone()],
                         edges: vec![],
                     });
-                    let text = chain(me, &path, other, "contract");
+                    let text = chain(me, "writes", &path, other, "contract");
                     hit(
                         row,
                         Rule::ContractClosure,
@@ -276,7 +268,7 @@ pub fn decide(r: &ResolvedIntent, leases: &LeaseTable, policy: &Policy, now: i64
                     symbols: vec![s.clone()],
                     edges: vec![],
                 });
-                let text = closure_read(me, &path, other);
+                let text = chain(me, "reads", &path, other, "contract");
                 hit(
                     row,
                     Rule::ClosureRead,
@@ -314,7 +306,7 @@ pub fn decide(r: &ResolvedIntent, leases: &LeaseTable, policy: &Policy, now: i64
     for (s, entry) in &r.closure {
         for row in leases.rows_for(s).iter().filter(live) {
             if row.mode == Mode::Read {
-                let text = closure_read(&row.agent, &entry.path, me);
+                let text = chain(&row.agent, "reads", &entry.path, me, "contract");
                 hit(
                     row,
                     Rule::ClosureRead,
@@ -332,7 +324,7 @@ pub fn decide(r: &ResolvedIntent, leases: &LeaseTable, policy: &Policy, now: i64
                 .writes
                 .get(&entry.origin)
                 .map_or("contract", |c| c.as_str());
-            let text = chain(&row.agent, &entry.path, me, change);
+            let text = chain(&row.agent, "writes", &entry.path, me, change);
             hit(
                 row,
                 Rule::ContractClosure,
@@ -353,9 +345,22 @@ pub fn decide(r: &ResolvedIntent, leases: &LeaseTable, policy: &Policy, now: i64
             .then_with(|| a.rule.cmp(&b.rule))
     });
 
-    let (conflicts, rest): (Vec<Hit>, Vec<Hit>) = hits
-        .into_iter()
-        .partition(|h| h.hot || h.severity >= policy.block_threshold);
+    // The advisory rule never blocks, whatever the thresholds and even on a
+    // hot symbol, and a weight of zero turns it off. One warning per lease
+    // and changed contract is enough: a read of a class expands to its
+    // members, and each of them may sit in the same closure.
+    let mut advised = std::collections::BTreeSet::new();
+    hits.retain(|h| {
+        h.rule != Rule::ClosureRead
+            || (h.severity > 0.0
+                && advised.insert((
+                    h.lease_id.clone(),
+                    h.path.as_ref().and_then(|p| p.symbols.last().cloned()),
+                )))
+    });
+    let (conflicts, rest): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| {
+        h.rule != Rule::ClosureRead && (h.hot || h.severity >= policy.block_threshold)
+    });
     let warnings: Vec<Hit> = rest
         .into_iter()
         .filter(|h| h.severity >= policy.warn_threshold)
@@ -684,6 +689,31 @@ mod tests {
         }
         // The rule is advisory: it is not a conflict between holds.
         assert!(!modes_conflict((Mode::Read, None), (Mode::Closure, None)));
+        // It never blocks: not on a hot symbol, and not when the thresholds
+        // are lower than its severity.
+        let mut hot = Policy {
+            hot_symbols: vec![PAY.into()],
+            block_threshold: 0.1,
+            warn_threshold: 0.1,
+            ..Policy::default()
+        };
+        for (held, new) in [(&changer, &reader), (&reader, &changer)] {
+            let table = granted(&g, held, 1);
+            let Verdict::AdmitWithWarning { reasons } = admit(new, &g, &table, &hot, 0).unwrap()
+            else {
+                panic!("expected a warning on a hot symbol");
+            };
+            assert!(reasons[0].hot && reasons[0].rule == Rule::ClosureRead);
+        }
+        hot.weights.closure_read = 0.0;
+        let table = granted(&g, &changer, 1);
+        assert_eq!(admit(&reader, &g, &table, &hot, 0).unwrap(), Verdict::Admit);
+        // Several symbols read in one closure give one warning.
+        let wide = intent("B", &[(REFUND, ChangeKind::Body)], &[PAY, MAIN]);
+        let Verdict::AdmitWithWarning { reasons } = verdict(&g, &changer, &wide) else {
+            panic!("expected a warning");
+        };
+        assert_eq!(reasons.len(), 1);
         // A weight of zero turns it off; a body change never triggers it.
         let mut quiet = Policy::default();
         quiet.weights.closure_read = 0.0;

@@ -455,6 +455,55 @@ fn commit_all(dir: &Path, msg: &str) {
     );
 }
 
+/// `Canned` at the next version, whose extraction finds nothing.
+struct CannedV2;
+
+impl LanguageAdapter for CannedV2 {
+    fn language(&self) -> LanguageId {
+        Canned.language()
+    }
+    fn version(&self) -> u32 {
+        Canned.version() + 1
+    }
+    fn handles(&self, path: &str) -> bool {
+        Canned.handles(path)
+    }
+    fn extract(&self, _: &SourceFile) -> FileFacts {
+        FileFacts::default()
+    }
+    fn resolve(&self, ctx: &FileContext, refs: &[RawRef], index: &SymbolIndex) -> Vec<Edge> {
+        Canned.resolve(ctx, refs, index)
+    }
+}
+
+/// A snapshot cached by one version of an adapter is rebuilt by the next.
+#[test]
+fn a_new_adapter_version_rebuilds_cached_snapshots() -> Result<()> {
+    git::check_version()?;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    run_git(dir, &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::write(
+        dir.join("src/Service.kt"),
+        serde_json::to_string(&service_facts("c1", "b1"))?,
+    )?;
+    commit_all(dir, "one");
+    let tree = git::tree_of(dir, "HEAD")?;
+    let mut store = MemStore::default();
+
+    let old = load_snapshot(dir, &tree, &[&Canned], &mut store)?;
+    assert!(old.index.contains(SERVICE));
+    // The same version is served from the cache.
+    let again = load_snapshot(dir, &tree, &[&Canned], &mut store)?;
+    assert_eq!(again.index.len(), old.index.len());
+
+    let new = load_snapshot(dir, &tree, &[&CannedV2], &mut store)?;
+    assert!(!new.index.contains(SERVICE), "served a stale snapshot");
+    assert!(new.index.contains("file:src/Service.kt"));
+    Ok(())
+}
+
 #[test]
 fn snapshots_are_commit_addressed_and_incremental() -> Result<()> {
     git::check_version()?;

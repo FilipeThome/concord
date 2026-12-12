@@ -13,7 +13,7 @@ How agents use it, and its limits, are in [docs/AGENTS.md](docs/AGENTS.md).
 
 ## Requirements
 
-- Rust 1.85 or later
+- Rust 1.89 or later
 - git 2.38 or later on `PATH`
 - Optional: [Mergiraf](https://mergiraf.org) on `PATH`; `concord hooks install`
   then configures it as the merge driver for Kotlin and Java

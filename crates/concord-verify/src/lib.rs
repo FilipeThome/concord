@@ -100,6 +100,10 @@ pub struct VerifyReport {
     pub textual_conflicts: Vec<String>,
     /// Test classes whose subjects lie in either side's impact closure.
     pub tests: Vec<String>,
+    /// Test classes that cover a changed symbol and do not exist after the
+    /// merge. With `run_tests` they fail the check unless the lease declared
+    /// their removal: a branch must not pass its tests by deleting them.
+    pub removed_tests: Vec<String>,
     /// Argument vector that runs them, when a runner is configured.
     pub test_command: Option<Vec<String>>,
     /// Exit code of the test run, when `run_tests` was set.
@@ -512,12 +516,22 @@ fn duplicate_migrations(target: &Graph, merged: &Graph, out: &mut Vec<SemanticCo
     }
 }
 
-/// Test classes to run: tests that reach a changed symbol directly, or a
-/// contract change through the impact closure, in the base or merged graph
-/// (`graphs`, the merged one last). Only tests that exist after the merge are
-/// returned: one the branch deleted cannot be run.
-fn select_tests(all: &[&SymbolChange], graphs: &[&Graph], policy: &Policy) -> Vec<String> {
-    let mut tests = BTreeSet::new();
+/// Tests that cover the changes.
+struct Selection {
+    /// Test classes to run: they exist after the merge.
+    run: Vec<String>,
+    /// Covering test classes that do not exist after the merge, each with
+    /// the keys through which a lease can declare the removal: the test, its
+    /// class and its file.
+    removed: BTreeMap<String, BTreeSet<SymbolKey>>,
+}
+
+/// Selects the tests that reach a changed symbol directly, or a contract
+/// change through the impact closure, in the base or merged graph (`graphs`,
+/// the merged one last).
+fn select_tests(all: &[&SymbolChange], graphs: &[&Graph], policy: &Policy) -> Selection {
+    let mut run = BTreeSet::new();
+    let mut removed: BTreeMap<String, BTreeSet<SymbolKey>> = BTreeMap::new();
     let merged = graphs.last().copied();
     for g in graphs {
         let present = |k: &&SymbolKey| g.index.contains(k);
@@ -546,18 +560,25 @@ fn select_tests(all: &[&SymbolChange], graphs: &[&Graph], policy: &Policy) -> Ve
                 .index
                 .get(&k)
                 .filter(|s| s.sym.is_test && s.sym.kind != SymbolKind::File)
-                .filter(|_| merged.is_some_and(|m| m.index.contains(&k)))
             else {
                 continue;
             };
-            let class = g
-                .index
-                .enclosing_class(&k)
-                .map_or(&s.sym.fqn, |c| &c.sym.fqn);
-            tests.insert(class.clone());
+            let class = g.index.enclosing_class(&k);
+            let name = class.map_or(&s.sym.fqn, |c| &c.sym.fqn).clone();
+            if merged.is_some_and(|m| m.index.contains(&k)) {
+                run.insert(name);
+            } else {
+                let via = removed.entry(name).or_default();
+                via.insert(k.clone());
+                via.extend(class.map(|c| c.sym.key.clone()));
+                via.insert(format!("file:{}", s.file));
+            }
         }
     }
-    tests.into_iter().collect()
+    Selection {
+        run: run.into_iter().collect(),
+        removed,
+    }
 }
 
 fn policy_at(repo: &Path, rev: &str) -> Result<Policy> {
@@ -651,26 +672,50 @@ pub fn verify<S: LeaseStore>(
 
     // Targeted re-verification.
     let both: Vec<&SymbolChange> = report.changes.iter().chain(&target_changes).collect();
-    report.tests = select_tests(&both, &[&g_base, &g_merged], &policy);
-    report.test_command = policy.verify.test_argv(&report.tests);
-    if req.run_tests && !report.tests.is_empty() {
-        if let Some(argv) = &report.test_command {
-            // Argument vector, no shell: test names can never be interpreted.
-            // The runner gets no stdin and its output goes to stderr: stdout
-            // carries the JSON report, and under MCP the protocol stream.
-            let status = Command::new(&argv[0])
-                .args(&argv[1..])
-                .current_dir(repo)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(std::io::stderr()))
-                .status();
-            report.test_exit_code = Some(
-                status
-                    .with_context(|| format!("cannot run test command `{}`", argv[0]))?
-                    .code()
-                    .unwrap_or(-1),
-            );
+    let selection = select_tests(&both, &[&g_base, &g_merged], &policy);
+    report.tests = selection.run;
+    report.removed_tests = selection.removed.keys().cloned().collect();
+    if req.run_tests {
+        let declared = |k: &SymbolKey| {
+            lease
+                .as_ref()
+                .and_then(|l| l.resolved.writes.get(k))
+                .is_some_and(|kind| kind.removes())
+        };
+        let silent: Vec<&str> = selection
+            .removed
+            .iter()
+            .filter(|(_, via)| !via.iter().any(declared))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !silent.is_empty() {
+            report.failures.push(format!(
+                "tests covering the change no longer exist and their removal was not \
+                 declared: {}",
+                silent.join(", ")
+            ));
         }
+    }
+    report.test_command = policy.verify.test_argv(&report.tests);
+    if req.run_tests
+        && !report.tests.is_empty()
+        && let Some(argv) = &report.test_command
+    {
+        // Argument vector, no shell: test names can never be interpreted.
+        // The runner gets no stdin and its output goes to stderr: stdout
+        // carries the JSON report, and under MCP the protocol stream.
+        let status = Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(repo)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(std::io::stderr()))
+            .status();
+        report.test_exit_code = Some(
+            status
+                .with_context(|| format!("cannot run test command `{}`", argv[0]))?
+                .code()
+                .unwrap_or(-1),
+        );
     }
 
     if !report.textual_conflicts.is_empty() {
@@ -699,11 +744,12 @@ pub fn verify<S: LeaseStore>(
     }
     report.ok = report.failures.is_empty();
 
-    if report.ok && req.release {
-        if let Some(l) = &lease {
-            report.woken = coordinator.release(&l.lease_id, &policy, now)?;
-            report.released = true;
-        }
+    if report.ok
+        && req.release
+        && let Some(l) = &lease
+    {
+        report.woken = coordinator.release(&l.lease_id, &policy, now)?;
+        report.released = true;
     }
     Ok(report)
 }

@@ -220,6 +220,7 @@ dependencies = [
  "concord-verify",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

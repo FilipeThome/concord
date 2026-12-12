@@ -42,16 +42,32 @@ fn quoted(s: &str) -> Option<(&str, &str)> {
     Some((&rest[..end], &rest[end + 1..]))
 }
 
-/// Every quoted string in `s`, each with the text that precedes it.
-fn all_quoted(mut s: &str) -> Vec<(&str, &str)> {
+/// Every quoted string in `s`, each with the text before and after it.
+fn all_quoted(mut s: &str) -> Vec<(&str, &str, &str)> {
     let mut out = Vec::new();
     while let Some(start) = s.find(['"', '\'']) {
         let before = &s[..start];
         let Some((value, after)) = quoted(&s[start..]) else {
             break;
         };
-        out.push((before, value));
+        out.push((before, value, after));
         s = after;
+    }
+    out
+}
+
+/// `line` without its quoted strings and without a trailing `//` comment.
+fn code_only(line: &str) -> String {
+    let mut out = String::new();
+    let mut s = line;
+    while let Some(start) = s.find(['"', '\'']) {
+        out.push_str(&s[..start]);
+        out.push(' ');
+        s = quoted(&s[start..]).map_or("", |(_, after)| after);
+    }
+    out.push_str(s);
+    if let Some(comment) = out.find("//") {
+        out.truncate(comment);
     }
     out
 }
@@ -63,13 +79,20 @@ fn coordinate_part(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// An artifact name, which may hold a variable (`scala-library_$scala`).
+fn artifact_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '$' | '{' | '}'))
+}
+
 /// `group:artifact[:version[:classifier]]`. The version may be empty, a
 /// number, a range or a `$variable`, but holds no space or slash.
 fn coordinate(value: &str) -> Option<(String, &str)> {
     let parts: Vec<&str> = value.split(':').collect();
     let ok = (2..=4).contains(&parts.len())
         && coordinate_part(parts[0])
-        && coordinate_part(parts[1])
+        && artifact_part(parts[1])
         && parts.get(2).is_none_or(|v| !v.contains([' ', '\t', '/']))
         && parts.get(3).is_none_or(|c| coordinate_part(c));
     ok.then(|| {
@@ -80,26 +103,49 @@ fn coordinate(value: &str) -> Option<(String, &str)> {
     })
 }
 
-/// A version catalog accessor after `prefix`: `libs.spring.web` in
-/// `implementation(libs.spring.web)`.
-fn catalog_alias(s: &str) -> Option<&str> {
-    let start = s.find("libs.")?;
-    if s[..start]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-    {
-        return None;
+/// Version catalog accessors in `code`, which holds no strings or comments:
+/// `libs.spring.web` in `implementation(libs.spring.web)`. A trailing call
+/// such as `.get()` is not part of the alias.
+fn catalog_aliases(code: &str) -> Vec<&str> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(found) = code[from..].find("libs.") {
+        let start = from + found;
+        let len = code[start..]
+            .find(|c: char| !(word(c) || c == '.'))
+            .unwrap_or(code.len() - start);
+        from = start + len;
+        let inside_word = code[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| word(c) || c == '.');
+        if inside_word {
+            continue;
+        }
+        let mut alias = code[start..from].trim_end_matches('.');
+        if code[from..].starts_with('(') {
+            alias = alias.rsplit_once('.').map_or("", |(a, _)| a);
+        }
+        if alias.len() > "libs.".len() {
+            out.push(alias);
+        }
     }
-    let alias = &s[start..];
-    let end = alias
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
-        .unwrap_or(alias.len());
-    let alias = alias[..end].trim_end_matches('.');
-    (alias.len() > "libs.".len()).then_some(alias)
+    out
 }
 
-/// Gradle (Kotlin or Groovy DSL). Recognised on a line that starts with a
+/// True when `call`, the text after a line's first word, is the argument of
+/// a call of that word: `("g:a:v")`, `'g:a:v'`, `libs.x`, or one nested call
+/// such as `platform("g:a:v")`. Assignments (`val fmt = "HH:mm"`) and
+/// property access (`kotlin.sourceSets["main"]`) are not.
+fn is_call(call: &str) -> bool {
+    let inner = call.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    call.starts_with(['(', '"', '\''])
+        || call.starts_with("libs.")
+        || (inner.len() < call.len() && inner.starts_with('('))
+}
+
+/// Gradle (Kotlin or Groovy DSL). Recognised on a line that is a
 /// configuration or plugin call:
 ///
 /// - `implementation("g:a:v")`, `api 'g:a:v'`, and every further coordinate
@@ -120,30 +166,35 @@ fn gradle(text: &str) -> Vec<Symbol> {
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric())
             .collect();
-        if config.is_empty() || line.starts_with("//") {
+        let rest = &line[config.len()..];
+        if config.is_empty() || !is_call(rest.trim_start()) {
             continue;
         }
-        let rest = &line[config.len()..];
         let strings = all_quoted(rest);
-        let version_after = |marker: &str| {
-            rest.split_once(marker)
+        // The version follows the id's closing quote, so an id that itself
+        // contains "version" is not taken for the keyword.
+        fn plugin_version(after: &str) -> &str {
+            after
+                .split_once("version")
                 .and_then(|(_, v)| quoted(v))
                 .map_or("", |(v, _)| v)
-        };
+        }
         match (config.as_str(), strings.first()) {
-            ("id", Some((_, value))) => {
+            ("id", Some((_, value, after))) => {
                 let key = format!("plugin:{value}");
-                out.push(dependency("gradle", &key, &[version_after("version")], n));
+                out.push(dependency("gradle", &key, &[plugin_version(after)], n));
                 continue;
             }
-            ("kotlin", Some((_, value))) if coordinate_part(value) => {
+            ("kotlin", Some((before, value, after)))
+                if before.trim() == "(" && coordinate_part(value) =>
+            {
                 let key = format!("plugin:org.jetbrains.kotlin.{value}");
-                out.push(dependency("gradle", &key, &[version_after("version")], n));
+                out.push(dependency("gradle", &key, &[plugin_version(after)], n));
                 continue;
             }
             _ => {}
         }
-        for (before, value) in &strings {
+        for (before, value, _) in &strings {
             if before.trim_end().ends_with("kotlin(") && coordinate_part(value) {
                 let key = format!("org.jetbrains.kotlin:kotlin-{value}");
                 out.push(dependency("gradle", &key, &[&config, ""], n));
@@ -151,7 +202,7 @@ fn gradle(text: &str) -> Vec<Symbol> {
                 out.push(dependency("gradle", &key, &[&config, version], n));
             }
         }
-        if let Some(alias) = catalog_alias(rest) {
+        for alias in catalog_aliases(&code_only(rest)) {
             out.push(dependency(
                 "gradle",
                 &format!("catalog:{alias}"),
@@ -211,7 +262,8 @@ impl LanguageAdapter for ArtifactsAdapter {
 
     fn version(&self) -> u32 {
         // 2: several coordinates per line, Kotlin shorthands, catalog aliases.
-        2
+        // 3: only call lines, plugin version after the id, aliases in code.
+        3
     }
 
     fn handles(&self, path: &str) -> bool {
@@ -318,6 +370,46 @@ dependencies {
         // The plugin version is part of its contract.
         let bumped = gradle(&text.replace("2.0.0", "2.1.0"));
         assert_ne!(s[0].contract_hash, bumped[0].contract_hash);
+    }
+
+    #[test]
+    fn gradle_lines_that_are_not_declarations() {
+        let text = r#"
+plugins {
+    id("com.github.ben-manes.versions") version "0.51.0"
+    id("com.palantir.git-version") version "3.0.0"
+}
+kotlin.sourceSets["main"].kotlin.srcDir("gen")
+val fmt = "HH:mm"
+dependencies {
+    // see libs.versions.toml
+    implementation(files("libs.jar"))
+    implementation(libs.junit.get())
+    api(mylibs.thing, libs.second.one) // libs.in.comment
+    implementation("org.scala-lang:scala-library_$scalaBinary:2.13")
+    testImplementation libs.groovy.style
+    implementation platform("org.x:bom:1.0")
+    implementation("unterminated:quote:1
+    implementation("é:ü:1")
+}
+"#;
+        let s = gradle(text);
+        assert_eq!(
+            keys(&s),
+            [
+                "gradle:plugin:com.github.ben-manes.versions",
+                "gradle:plugin:com.palantir.git-version",
+                "gradle:catalog:libs.junit",
+                "gradle:catalog:libs.second.one",
+                "gradle:org.scala-lang:scala-library_$scalaBinary",
+                "gradle:catalog:libs.groovy.style",
+                "gradle:org.x:bom",
+            ]
+        );
+        // A version bump of a plugin whose id contains "version" is seen.
+        let bumped = gradle(&text.replace("0.51.0", "0.99.0").replace("3.0.0", "3.1.0"));
+        assert_ne!(s[0].contract_hash, bumped[0].contract_hash);
+        assert_ne!(s[1].contract_hash, bumped[1].contract_hash);
     }
 
     #[test]

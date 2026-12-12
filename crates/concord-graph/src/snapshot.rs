@@ -71,6 +71,9 @@ pub fn flyway_key(path: &str, version: &str) -> String {
     format!("flyway:{version}@{dir}")
 }
 
+/// Key recording the adapter versions the cached snapshots were built with.
+const ADAPTERS_KEY: &str = "meta/adapters";
+
 fn snap_key(tree: &str) -> String {
     format!("snap/{SCHEMA_VERSION}/{tree}")
 }
@@ -242,11 +245,25 @@ pub fn load_snapshot(
     adapters: &[&dyn LanguageAdapter],
     store: &mut dyn BytesStore,
 ) -> Result<Graph> {
-    if let Some(bytes) = store.get(&snap_key(tree))? {
-        if let Ok(g) = Graph::from_bytes(&bytes) {
-            touch(store, tree)?;
-            return Ok(g);
+    // A snapshot is built from the facts of every adapter. When an adapter's
+    // version changes, the snapshots built with the old one are dropped:
+    // otherwise two trees would be compared across extractor versions and
+    // every difference between the extractors would look like a change.
+    let signature: String = adapters
+        .iter()
+        .map(|a| format!("{}={};", a.language().0, a.version()))
+        .collect();
+    if store.get(ADAPTERS_KEY)?.as_deref() != Some(signature.as_bytes()) {
+        for key in store.keys("snap/")? {
+            store.delete(&key)?;
         }
+        store.put(ADAPTERS_KEY, signature.as_bytes())?;
+    }
+    if let Some(bytes) = store.get(&snap_key(tree))?
+        && let Ok(g) = Graph::from_bytes(&bytes)
+    {
+        touch(store, tree)?;
+        return Ok(g);
     }
     let listing = git::ls_tree(repo, tree)?;
     let fact_key = |a: &dyn LanguageAdapter, blob: &str| {
