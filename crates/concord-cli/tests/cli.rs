@@ -1624,3 +1624,127 @@ fn crate_dependencies_point_inward() {
         ["concord-core", "concord-graph", "concord-store"]
     );
 }
+
+fn skill_install(dir: &Path, args: &[&str]) -> (i32, Value, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_concord"))
+        .arg("--repo")
+        .arg(dir)
+        .args(["skill", "install"])
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        serde_json::from_slice(&out.stdout).unwrap_or(Value::Null),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+#[test]
+fn the_skill_installs_for_any_agent_and_reinstalls_cleanly() {
+    let repo = Repo::new();
+    let agents_md = repo.dir.join("AGENTS.md");
+    std::fs::write(&agents_md, "# House rules\n\nUse tabs.\n").unwrap();
+
+    // From a subdirectory: the skill still lands at the repository root.
+    let sub = repo.dir.join("src/main");
+    let (code, out, stderr) = skill_install(&sub, &["--agents-md"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(out["files"].as_array().unwrap().len(), 5, "{out:#}");
+    for dir in [".agents/skills", ".claude/skills"] {
+        let skill = std::fs::read_to_string(repo.dir.join(dir).join("concord/SKILL.md")).unwrap();
+        assert!(skill.starts_with("---"), "{dir}");
+        assert!(skill.contains("name: concord"), "{dir}");
+        assert!(
+            repo.dir
+                .join(dir)
+                .join("concord/references/guide.md")
+                .is_file()
+        );
+    }
+    let first = std::fs::read_to_string(&agents_md).unwrap();
+    assert!(first.starts_with("# House rules\n\nUse tabs.\n"), "{first}");
+    assert!(first.contains("Declare before you edit."));
+    assert!(!first.contains("name: concord"), "front matter leaked");
+
+    // A second run changes nothing and does not duplicate the block.
+    let (code, _, stderr) = skill_install(&repo.dir, &["--agents-md"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&agents_md).unwrap(), first);
+    assert_eq!(first.matches("<!-- concord:begin -->").count(), 1);
+
+    // A damaged block is refused and the file is left alone.
+    let damaged = first.replace("<!-- concord:end -->", "");
+    std::fs::write(&agents_md, &damaged).unwrap();
+    let (code, _, stderr) = skill_install(&repo.dir, &["--agents-md"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("AGENTS.md"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&agents_md).unwrap(), damaged);
+
+    // No Concord state was created by installing the skill.
+    assert!(!repo.dir.join(".concord").exists());
+}
+
+#[test]
+fn the_skill_goes_to_a_chosen_directory_and_spares_foreign_files() {
+    // Not a git repository: --dir needs none.
+    let tmp = tempfile::tempdir().unwrap();
+    let skills = tmp.path().join("my agent/skills");
+    let flag = skills.to_str().unwrap();
+    let (code, out, stderr) = skill_install(tmp.path(), &["--dir", flag]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(out["files"].as_array().unwrap().len(), 2, "{out:#}");
+    assert_eq!(out["agents_md"], Value::Null);
+    let skill = skills.join("concord/SKILL.md");
+    assert!(skill.is_file());
+    assert!(!tmp.path().join(".claude").exists());
+
+    // Someone else's skill of the same name is kept unless forced, and a
+    // refusal writes nothing at all.
+    let guide = skills.join("concord/references/guide.md");
+    // It may even claim the same name, or not be readable as text.
+    std::fs::write(&skill, [0xff, 0xfe, b'm', 0, b'e', 0]).unwrap();
+    let (code, _, _) = skill_install(tmp.path(), &["--dir", flag]);
+    assert_eq!(code, 1);
+    assert_eq!(std::fs::read(&skill).unwrap().len(), 6);
+    std::fs::write(&skill, "---\nname: concord\n---\nmine\n").unwrap();
+    std::fs::remove_file(&guide).unwrap();
+    let (code, _, stderr) = skill_install(tmp.path(), &["--dir", flag]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("--force"), "{stderr}");
+    assert!(std::fs::read_to_string(&skill).unwrap().contains("mine"));
+    assert!(!guide.exists());
+    let (code, _, stderr) = skill_install(tmp.path(), &["--dir", flag, "--force"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        std::fs::read_to_string(&skill)
+            .unwrap()
+            .contains("name: concord")
+    );
+
+    // A target that cannot be written stops the run before the first write.
+    let good = tmp.path().join("good");
+    let bad = tmp.path().join("bad");
+    std::fs::create_dir_all(bad.join("concord")).unwrap();
+    std::fs::write(bad.join("concord/references"), "a file").unwrap();
+    let (code, _, _) = skill_install(
+        tmp.path(),
+        &[
+            "--dir",
+            good.to_str().unwrap(),
+            "--dir",
+            bad.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(!good.exists());
+    assert!(!bad.join("concord/SKILL.md").exists());
+
+    // The defaults need a repository; AGENTS.md and --dir cannot be global.
+    let (code, _, _) = skill_install(tmp.path(), &["--global", "--dir", flag]);
+    assert_eq!(code, 2);
+    let (code, _, _) = skill_install(tmp.path(), &[]);
+    assert_eq!(code, 1);
+    let (code, _, _) = skill_install(tmp.path(), &["--global", "--agents-md"]);
+    assert_eq!(code, 2);
+}
