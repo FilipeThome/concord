@@ -1,10 +1,11 @@
 //! `concord`: index, declare, extend, heartbeat, release, status, why, query,
-//! verify, mcp and git hooks.
+//! verify, mcp, git hooks and the agent skill.
 //!
 //! Exit status: 0 on success, 2 when the answer is "no" (a blocked intent, a
 //! failed verification, a rejected commit), 1 on errors.
 
 mod hooks;
+mod skill;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -108,6 +109,11 @@ enum Cmd {
         #[command(subcommand)]
         action: HooksCmd,
     },
+    /// Manage the agent skill that teaches coding agents to use Concord.
+    Skill {
+        #[command(subcommand)]
+        action: SkillCmd,
+    },
     /// Entry points called by the installed git hooks.
     Hook {
         #[command(subcommand)]
@@ -129,6 +135,26 @@ enum HooksCmd {
     /// Install pre-commit and pre-push hooks.
     Install {
         /// Replace hooks that Concord did not write.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// Install the skill into `.agents/skills` and `.claude/skills`.
+    Install {
+        /// Install under the home directory, for every repository.
+        #[arg(long, conflicts_with = "agents_md")]
+        global: bool,
+        /// Skills directory to write `concord/` into, instead of the defaults.
+        /// A relative path is taken from the current directory.
+        #[arg(long = "dir", value_name = "SKILLS_DIR", conflicts_with = "global")]
+        dirs: Vec<PathBuf>,
+        /// Also write the rules into the repository's AGENTS.md.
+        #[arg(long)]
+        agents_md: bool,
+        /// Replace files that Concord did not write.
         #[arg(long)]
         force: bool,
     },
@@ -164,9 +190,32 @@ fn run(cli: Cli) -> Result<u8> {
         Some(d) => d,
         None => std::env::current_dir()?,
     };
+    // Installing the skill needs no index and, with --global or --dir, no
+    // repository.
+    let command = match cli.command {
+        Cmd::Skill {
+            action:
+                SkillCmd::Install {
+                    global,
+                    dirs,
+                    agents_md,
+                    force,
+                },
+        } => {
+            let options = skill::Options {
+                global,
+                dirs,
+                agents_md,
+                force,
+            };
+            print(&skill::install(&dir, &options)?)?;
+            return Ok(0);
+        }
+        other => other,
+    };
     let mut repo = Repo::open(&dir)?;
     let blocked = |v: &Verdict| if v.is_block() { NO } else { 0 };
-    Ok(match cli.command {
+    Ok(match command {
         Cmd::Index { rev } => {
             print(&repo.index(rev.as_deref())?)?;
             0
@@ -276,6 +325,7 @@ fn run(cli: Cli) -> Result<u8> {
             print(&hooks::install(repo.root(), force)?)?;
             0
         }
+        Cmd::Skill { .. } => unreachable!("handled before the repository is opened"),
         Cmd::Hook {
             which: HookCmd::PreCommit,
         } => hooks::pre_commit(&mut repo)?,
