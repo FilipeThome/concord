@@ -1,0 +1,2 @@
+# Test fixtures are hashed byte for byte: never convert line endings.
+crates/concord-lang-generic/tests/fixtures/** -text

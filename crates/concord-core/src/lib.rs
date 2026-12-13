@@ -16,4 +16,4 @@ pub use model::{
     ChangeKind, ClosureEntry, Edge, EdgeKind, GraphView, Intent, LeaseRow, LeaseTable, Mode, Path,
     ResolvedIntent, SymbolId, SymbolKey, SymbolKind, WriteDecl,
 };
-pub use policy::{Policy, PolicyError, VerifyPolicy, Weights, glob_match};
+pub use policy::{LanguagePin, Policy, PolicyError, VerifyPolicy, Weights, glob_match};

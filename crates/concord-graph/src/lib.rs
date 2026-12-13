@@ -22,6 +22,6 @@ pub use graph::{Graph, SymbolChange, diff};
 pub use index::{IndexedSymbol, SymbolIndex};
 pub use resolve::resolve_refs;
 pub use snapshot::{
-    BytesStore, FileInput, SCHEMA_VERSION, assemble, flyway_key, flyway_version, is_test_path,
-    load_snapshot, prune,
+    BytesStore, FileInput, SCHEMA_VERSION, adapter_signature, assemble, flyway_key, flyway_version,
+    is_test_path, load_snapshot, prune, snapshot_key,
 };

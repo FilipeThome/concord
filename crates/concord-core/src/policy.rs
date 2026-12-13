@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Per-rule weights. Severity of a hit is `weight x path confidence`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +77,102 @@ impl VerifyPolicy {
     }
 }
 
+/// A language pack pinned by content: a tree-sitter grammar compiled to
+/// WebAssembly and its tags query, each fetched from a URL and accepted only
+/// when its SHA-256 matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanguagePin {
+    /// File extensions the pack claims, with the leading dot.
+    pub extensions: Vec<String>,
+    /// `https` URL of the grammar (`.wasm`).
+    pub grammar: String,
+    /// Lowercase hex SHA-256 of the grammar.
+    pub grammar_sha256: String,
+    /// `https` URL of the tags query (`tags.scm`).
+    pub tags: String,
+    /// Lowercase hex SHA-256 of the tags query.
+    pub tags_sha256: String,
+}
+
+/// `^[a-z0-9][a-z0-9_-]{0,31}$`. The name becomes a symbol key prefix, a
+/// store key segment and a C string handed to the grammar loader, so it
+/// carries no separator, no NUL and nothing outside this set.
+fn valid_language_name(name: &str) -> bool {
+    let tail = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
+    match name.as_bytes() {
+        [first, rest @ ..] => {
+            (first.is_ascii_lowercase() || first.is_ascii_digit())
+                && rest.len() <= 31
+                && rest.iter().copied().all(tail)
+        }
+        [] => false,
+    }
+}
+
+/// `^\.[A-Za-z0-9_+-]{1,16}$`
+fn valid_extension(ext: &str) -> bool {
+    ext.strip_prefix('.').is_some_and(|rest| {
+        (1..=16).contains(&rest.len())
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+    })
+}
+
+/// `^[0-9a-f]{64}$`. The hash names the cached file, so this is also what
+/// keeps a pin from pointing outside the cache directory.
+fn valid_sha256(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `https://` followed by something, without whitespace or control
+/// characters.
+fn valid_url(url: &str) -> bool {
+    url.strip_prefix("https://").is_some_and(|rest| {
+        !rest.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
+impl LanguagePin {
+    /// Checks the pin of the pack called `name` on its own. That no two packs
+    /// claim one extension is checked by [`Policy::from_toml`].
+    pub fn validate(&self, name: &str) -> Result<(), PolicyError> {
+        let invalid = |what: &str| {
+            // The name is only echoed once it is known to be harmless.
+            let shown = if valid_language_name(name) { name } else { "?" };
+            Err(PolicyError::Invalid(format!("languages.{shown}: {what}")))
+        };
+        if !valid_language_name(name) {
+            return invalid(
+                "a language name is 1 to 32 characters of a-z, 0-9, `_` and `-`, \
+                 starting with a letter or digit",
+            );
+        }
+        if self.extensions.is_empty() {
+            return invalid("extensions must not be empty");
+        }
+        if !self.extensions.iter().all(|e| valid_extension(e)) {
+            return invalid(
+                "an extension is a dot followed by 1 to 16 characters of \
+                 A-Z, a-z, 0-9, `_`, `+` and `-`",
+            );
+        }
+        if !(valid_url(&self.grammar) && valid_url(&self.tags)) {
+            return invalid(
+                "grammar and tags must be https:// URLs without whitespace or control characters",
+            );
+        }
+        if !(valid_sha256(&self.grammar_sha256) && valid_sha256(&self.tags_sha256)) {
+            return invalid("grammar_sha256 and tags_sha256 must be 64 lowercase hex digits");
+        }
+        Ok(())
+    }
+}
+
 /// Repository policy, read from `concord.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -94,6 +191,9 @@ pub struct Policy {
     pub hot_symbols: Vec<String>,
     pub weights: Weights,
     pub verify: VerifyPolicy,
+    /// Language packs by name. The name is the symbol key prefix of the
+    /// pack's symbols.
+    pub languages: BTreeMap<String, LanguagePin>,
 }
 
 impl Default for Policy {
@@ -107,6 +207,7 @@ impl Default for Policy {
             hot_symbols: Vec::new(),
             weights: Weights::default(),
             verify: VerifyPolicy::default(),
+            languages: BTreeMap::new(),
         }
     }
 }
@@ -154,6 +255,17 @@ impl Policy {
                 return Err(PolicyError::Invalid(format!(
                     "{n} must be a non-negative number"
                 )));
+            }
+        }
+        let mut claimed: BTreeMap<&str, &str> = BTreeMap::new();
+        for (name, pin) in &p.languages {
+            pin.validate(name)?;
+            for ext in &pin.extensions {
+                if let Some(other) = claimed.insert(ext, name) {
+                    return Err(PolicyError::Invalid(format!(
+                        "languages.{name}: extension {ext} is already claimed by `{other}`"
+                    )));
+                }
             }
         }
         Ok(p)
@@ -236,6 +348,154 @@ mod tests {
         assert!(Policy::from_toml("max_hop = 3").is_err());
         assert!(Policy::from_toml("block_threshold = 1.5").is_err());
         assert!(Policy::from_toml("warn_threshold = 0.9\nblock_threshold = 0.5").is_err());
+    }
+
+    const SHA: &str = "16108b50df4ee9a30168794252ab55e7c93bfc5765d7fa0aa3e335752c515f47";
+
+    fn pin() -> LanguagePin {
+        LanguagePin {
+            extensions: vec![".py".into()],
+            grammar: "https://example.com/python.wasm".into(),
+            grammar_sha256: SHA.into(),
+            tags: "https://example.com/tags.scm".into(),
+            tags_sha256: SHA.into(),
+        }
+    }
+
+    /// `concord.toml` text pinning the given packs.
+    fn pinned(packs: &[(&str, &LanguagePin)]) -> String {
+        let policy = Policy {
+            languages: packs
+                .iter()
+                .map(|(name, pin)| (name.to_string(), (*pin).clone()))
+                .collect(),
+            ..Default::default()
+        };
+        toml::to_string(&policy).unwrap()
+    }
+
+    #[test]
+    fn parses_a_language_pin() {
+        let text = format!(
+            "strict = true\n[languages.python]\nextensions = [\".py\", \".pyi\"]\n\
+             grammar = \"https://example.com/python.wasm\"\ngrammar_sha256 = \"{SHA}\"\n\
+             tags = \"https://example.com/tags.scm\"\ntags_sha256 = \"{SHA}\"\n"
+        );
+        let p = Policy::from_toml(&text).unwrap();
+        assert!(p.strict);
+        let python = &p.languages["python"];
+        assert_eq!(python.extensions, [".py", ".pyi"]);
+        assert_eq!(python.grammar, "https://example.com/python.wasm");
+        assert_eq!(python.tags_sha256, SHA);
+        // What is written back parses to the same policy.
+        assert_eq!(Policy::from_toml(&toml::to_string(&p).unwrap()).unwrap(), p);
+        // The longest name and the names of the built-in packs are valid.
+        for name in ["c_sharp", "objective-c", "0", &"a".repeat(32)] {
+            assert!(
+                Policy::from_toml(&pinned(&[(name, &pin())])).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_language_names_outside_the_safe_set() {
+        let long = "a".repeat(33);
+        for name in [
+            "", "a/b", "../x", "a:b", "a\0b", "Python", "_x", "-x", "a.b", "a b", "pythön", &long,
+        ] {
+            let err = pin().validate(name).unwrap_err();
+            assert!(matches!(err, PolicyError::Invalid(_)), "{name:?}");
+            assert!(
+                Policy::from_toml(&pinned(&[(name, &pin())])).is_err(),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_hashes_that_are_not_64_lowercase_hex_digits() {
+        let upper = SHA.to_uppercase();
+        for hash in ["../../x", "", &SHA[..63], &format!("{SHA}0"), &upper] {
+            for grammar in [true, false] {
+                let mut bad = pin();
+                if grammar {
+                    bad.grammar_sha256 = hash.into();
+                } else {
+                    bad.tags_sha256 = hash.into();
+                }
+                assert!(
+                    Policy::from_toml(&pinned(&[("python", &bad)])).is_err(),
+                    "{hash:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_urls_that_are_not_plain_https() {
+        for url in [
+            "http://example.com/python.wasm",
+            "file:///etc/passwd",
+            "https://",
+            "",
+            "HTTPS://example.com/x",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://example.com/a\u{7f}",
+            " https://example.com/x",
+        ] {
+            for grammar in [true, false] {
+                let mut bad = pin();
+                if grammar {
+                    bad.grammar = url.into();
+                } else {
+                    bad.tags = url.into();
+                }
+                assert!(
+                    Policy::from_toml(&pinned(&[("python", &bad)])).is_err(),
+                    "{url:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_bad_missing_and_duplicate_extensions() {
+        let with = |extensions: &[&str]| LanguagePin {
+            extensions: extensions.iter().map(|e| e.to_string()).collect(),
+            ..pin()
+        };
+        for extensions in [
+            &[][..],
+            &["py"],
+            &["."],
+            &[".a/b"],
+            &[".py", ".p y"],
+            &[".abcdefghijklmnopq"],
+        ] {
+            let bad = with(extensions);
+            assert!(
+                Policy::from_toml(&pinned(&[("python", &bad)])).is_err(),
+                "{extensions:?}"
+            );
+        }
+        assert!(Policy::from_toml(&pinned(&[("cpp", &with(&[".c++", ".h_x", ".C-1"]))])).is_ok());
+
+        // One extension, two packs: which one parses the file would depend on
+        // their order.
+        let both = pinned(&[("python", &pin()), ("stubs", &with(&[".pyi", ".py"]))]);
+        assert!(Policy::from_toml(&both).is_err());
+        assert!(Policy::from_toml(&pinned(&[("python", &with(&[".py", ".py"]))])).is_err());
+        let apart = pinned(&[("python", &pin()), ("stubs", &with(&[".pyi"]))]);
+        assert_eq!(Policy::from_toml(&apart).unwrap().languages.len(), 2);
+    }
+
+    #[test]
+    fn rejects_unknown_and_missing_pin_fields() {
+        let text = pinned(&[("python", &pin())]);
+        assert!(Policy::from_toml(&format!("{text}command = \"x\"\n")).is_err());
+        assert!(Policy::from_toml("[languages.python]\nextensions = [\".py\"]\n").is_err());
     }
 
     #[test]

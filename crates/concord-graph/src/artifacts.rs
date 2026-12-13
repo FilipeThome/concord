@@ -257,7 +257,7 @@ fn maven(text: &str) -> Vec<Symbol> {
 
 impl LanguageAdapter for ArtifactsAdapter {
     fn language(&self) -> LanguageId {
-        LanguageId("artifacts")
+        LanguageId("artifacts".into())
     }
 
     fn version(&self) -> u32 {
@@ -277,17 +277,17 @@ impl LanguageAdapter for ArtifactsAdapter {
         )
     }
 
-    fn extract(&self, file: &SourceFile) -> FileFacts {
+    fn extract(&self, file: &SourceFile) -> anyhow::Result<FileFacts> {
         // Decided by content, not by path: facts are cached by blob id.
         let symbols = if file.text.trim_start().starts_with('<') {
             maven(file.text)
         } else {
             gradle(file.text)
         };
-        FileFacts {
+        Ok(FileFacts {
             symbols,
             ..Default::default()
-        }
+        })
     }
 
     fn resolve(&self, _ctx: &FileContext, _refs: &[RawRef], _index: &SymbolIndex) -> Vec<Edge> {

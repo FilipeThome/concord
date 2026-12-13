@@ -155,6 +155,11 @@ pub trait GraphView {
     fn contained(&self, symbol: &str) -> Vec<SymbolKey>;
     /// Reverse edges: symbols that depend on `symbol`.
     fn dependents(&self, symbol: &str) -> Vec<(SymbolKey, EdgeKind, f64)>;
+    /// Every class or file `key` sits in, up to its `file:` symbol. For a
+    /// key the graph does not have (a member about to be added), the
+    /// containers of its owner: the part of `owner#member` before the `#`,
+    /// when the graph has it. Empty when no container is known.
+    fn containers(&self, key: &str) -> Vec<SymbolKey>;
 }
 
 /// A dependency path. `symbols[0]` is the dependant, the last element is the
@@ -198,6 +203,12 @@ pub struct ResolvedIntent {
     pub writes: BTreeMap<SymbolKey, ChangeKind>,
     pub reads: BTreeSet<SymbolKey>,
     pub closure: BTreeMap<SymbolKey, ClosureEntry>,
+    /// Containers of the written symbols that the intent does not write
+    /// itself. Held so that a write of the whole file or class by another
+    /// agent conflicts with a write inside it, including one added after the
+    /// other side was planned.
+    #[serde(default)]
+    pub inside: BTreeSet<SymbolKey>,
 }
 
 /// Mode a lease holds a symbol in.
@@ -208,6 +219,8 @@ pub enum Mode {
     WriteContract,
     Read,
     Closure,
+    /// A container of a symbol the lease writes.
+    Inside,
 }
 
 impl Mode {
@@ -218,6 +231,7 @@ impl Mode {
             Mode::WriteContract => "write-contract",
             Mode::Read => "read",
             Mode::Closure => "closure",
+            Mode::Inside => "inside",
         }
     }
 
@@ -228,6 +242,7 @@ impl Mode {
             "write-contract" => Mode::WriteContract,
             "read" => Mode::Read,
             "closure" => Mode::Closure,
+            "inside" => Mode::Inside,
             _ => return None,
         })
     }
@@ -307,6 +322,7 @@ impl ResolvedIntent {
         let mut k: BTreeSet<SymbolKey> = self.writes.keys().cloned().collect();
         k.extend(self.reads.iter().cloned());
         k.extend(self.closure.keys().cloned());
+        k.extend(self.inside.iter().cloned());
         k
     }
 
@@ -342,6 +358,9 @@ impl ResolvedIntent {
                 ..base(s, Mode::Closure)
             });
         }
+        for s in &self.inside {
+            rows.push(base(s, Mode::Inside));
+        }
         rows
     }
 
@@ -355,6 +374,9 @@ impl ResolvedIntent {
             }
         }
         self.reads.extend(delta.reads);
+        self.inside.extend(delta.inside);
+        let writes = &self.writes;
+        self.inside.retain(|k| !writes.contains_key(k));
         for (s, e) in delta.closure {
             match self.closure.get(&s) {
                 Some(cur) if cur.confidence >= e.confidence => {}

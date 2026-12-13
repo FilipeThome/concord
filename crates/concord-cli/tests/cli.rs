@@ -882,6 +882,29 @@ fn a_grant_on_the_file_that_gains_a_shared_key_covers_it() {
     assert_eq!(report["ok"], true, "{report:#}");
 }
 
+/// A lease on a whole file was planned before a commit added a method to
+/// it. The method is not in that lease's expansion, but its file is held:
+/// another agent writing the method is blocked on the file.
+#[test]
+fn a_file_lease_blocks_writes_to_a_method_added_after_it() {
+    const SERVICE: &str = "src/main/kotlin/com/shop/OrderService.kt";
+    const VOID: &str = "kotlin:com.shop.OrderService#void(Money)";
+    let repo = Repo::new();
+    repo.admitted(json!({"agent": "A", "writes": [write(&format!("file:{SERVICE}"), "body")]}));
+    repo.edit(
+        SERVICE,
+        "    fun refund(",
+        "    fun void(amount: Money): Receipt {\n        return gateway.reverse(amount)\n    }\n\n    fun refund(",
+    );
+    repo.commit("void");
+    let (code, out, stderr) = repo.declare(json!({"agent": "B", "writes": [write(VOID, "body")]}));
+    assert_eq!(code, 2, "{stderr}\n{out:#}");
+    let hit = first_conflict(&out);
+    assert_eq!(hit["rule"], "write_write", "{out:#}");
+    assert_eq!(hit["agent"], "A", "{out:#}");
+    assert_eq!(hit["symbol"], format!("file:{SERVICE}"), "{out:#}");
+}
+
 /// An `add` grant on a new file covers what is new in it. It does not cover
 /// a rename, a delete or a contract change of something that existed.
 #[test]
@@ -1623,6 +1646,35 @@ fn crate_dependencies_point_inward() {
         internal("concord-verify"),
         ["concord-core", "concord-graph", "concord-store"]
     );
+    // Only the CLI downloads and runs WebAssembly: the MCP server, and the
+    // pack crate it uses, link neither an HTTP client nor a wasm runtime.
+    assert_eq!(internal("concord-packs"), ["concord-core", "concord-graph"]);
+    let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args([
+            "tree",
+            "-p",
+            "concord-mcp",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+        ])
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tree = String::from_utf8_lossy(&out.stdout);
+    assert!(tree.contains("concord-packs"), "{tree}");
+    for forbidden in ["ureq", "wasmtime", "concord-lang-generic"] {
+        assert!(
+            !tree.lines().any(|l| l.starts_with(forbidden)),
+            "concord-mcp depends on {forbidden}:\n{tree}"
+        );
+    }
 }
 
 fn skill_install(dir: &Path, args: &[&str]) -> (i32, Value, String) {

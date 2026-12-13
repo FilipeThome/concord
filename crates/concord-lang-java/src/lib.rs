@@ -18,7 +18,7 @@ pub struct JavaAdapter;
 
 impl LanguageAdapter for JavaAdapter {
     fn language(&self) -> LanguageId {
-        LanguageId("java")
+        LanguageId("java".into())
     }
 
     fn version(&self) -> u32 {
@@ -29,8 +29,8 @@ impl LanguageAdapter for JavaAdapter {
         path.ends_with(".java")
     }
 
-    fn extract(&self, file: &SourceFile) -> FileFacts {
-        extract::extract(file.text)
+    fn extract(&self, file: &SourceFile) -> anyhow::Result<FileFacts> {
+        Ok(extract::extract(file.text))
     }
 
     fn resolve(&self, ctx: &FileContext, refs: &[RawRef], index: &SymbolIndex) -> Vec<Edge> {

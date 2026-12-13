@@ -2,13 +2,13 @@ use crate::facts::{FileContext, FileFacts, LanguageAdapter, RawRef, RefKind, Sou
 use crate::graph::Graph;
 use crate::index::SymbolIndex;
 use crate::{git, hash};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use concord_core::{Edge, EdgeKind, SymbolKey, SymbolKind};
 use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Bump when the snapshot format or assembly rules change.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 /// Snapshots kept by [`prune`] besides the ones still referenced by leases.
 const KEEP_RECENT: usize = 5;
 const RECENT_KEY: &str = "recent";
@@ -71,11 +71,35 @@ pub fn flyway_key(path: &str, version: &str) -> String {
     format!("flyway:{version}@{dir}")
 }
 
-/// Key recording the adapter versions the cached snapshots were built with.
-const ADAPTERS_KEY: &str = "meta/adapters";
+/// Digest of the adapter set a snapshot is built with: in adapter order, each
+/// adapter's language id, fingerprint and configured extensions.
+///
+/// A snapshot holds the facts of every adapter, so it is only valid for the
+/// exact set that built it. Otherwise two trees would be compared across
+/// extractors and every difference between them would look like a change.
+pub fn adapter_signature(adapters: &[&dyn LanguageAdapter]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for a in adapters {
+        let extensions = a.extensions();
+        parts.push(a.language().0.into_owned());
+        parts.push(a.fingerprint());
+        // The count keeps one adapter's extensions apart from the next
+        // adapter's language id.
+        parts.push(extensions.len().to_string());
+        parts.extend(extensions);
+    }
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    hash(&parts)
+}
 
-fn snap_key(tree: &str) -> String {
-    format!("snap/{SCHEMA_VERSION}/{tree}")
+/// Store key of the snapshot of `tree` built by the adapter set with this
+/// [`adapter_signature`]: `snap/<SCHEMA_VERSION>/<signature>/<tree>`.
+///
+/// The signature is part of the key, not a stored marker that invalidates the
+/// rest: two processes with different adapter sets share one store and must
+/// not delete each other's snapshots.
+pub fn snapshot_key(signature: &str, tree: &str) -> String {
+    format!("snap/{SCHEMA_VERSION}/{signature}/{tree}")
 }
 
 /// Assembles the graph of one tree from per-file facts.
@@ -235,39 +259,30 @@ pub fn assemble(tree: &str, files: &[FileInput]) -> Graph {
 
 /// Returns the graph of a git tree, building and caching it when needed.
 ///
-/// Facts are cached under `(adapter id, extractor version, blob id)`, so only
-/// blobs never seen before are parsed. Snapshots are cached under the tree
-/// id, so the graph for an intent's base commit is exact however far the main
-/// branch has moved.
+/// Facts are cached under `(adapter id, adapter fingerprint, blob id)`, so
+/// only blobs never seen before are parsed. Snapshots are cached under the
+/// adapter set and the tree id, so the graph for an intent's base commit is
+/// exact however far the main branch has moved.
+///
+/// A file its adapter cannot extract fails the whole call: nothing is cached
+/// for it and no snapshot is stored, so the next call tries again.
 pub fn load_snapshot(
     repo: &Path,
     tree: &str,
     adapters: &[&dyn LanguageAdapter],
     store: &mut dyn BytesStore,
 ) -> Result<Graph> {
-    // A snapshot is built from the facts of every adapter. When an adapter's
-    // version changes, the snapshots built with the old one are dropped:
-    // otherwise two trees would be compared across extractor versions and
-    // every difference between the extractors would look like a change.
-    let signature: String = adapters
-        .iter()
-        .map(|a| format!("{}={};", a.language().0, a.version()))
-        .collect();
-    if store.get(ADAPTERS_KEY)?.as_deref() != Some(signature.as_bytes()) {
-        for key in store.keys("snap/")? {
-            store.delete(&key)?;
-        }
-        store.put(ADAPTERS_KEY, signature.as_bytes())?;
-    }
-    if let Some(bytes) = store.get(&snap_key(tree))?
+    let signature = adapter_signature(adapters);
+    let snap_key = snapshot_key(&signature, tree);
+    if let Some(bytes) = store.get(&snap_key)?
         && let Ok(g) = Graph::from_bytes(&bytes)
     {
-        touch(store, tree)?;
+        touch(store, &signature, tree)?;
         return Ok(g);
     }
     let listing = git::ls_tree(repo, tree)?;
     let fact_key = |a: &dyn LanguageAdapter, blob: &str| {
-        format!("facts/{}/{}/{blob}", a.language().0, a.version())
+        format!("facts/{}/{}/{blob}", a.language().0, a.fingerprint())
     };
 
     let mut cached: BTreeMap<usize, FileFacts> = BTreeMap::new();
@@ -297,7 +312,9 @@ pub fn load_snapshot(
         let (path, blob) = (&listing[i].path, &listing[i].id);
         let a = adapter_for(&listing[i]).expect("adapter chosen above");
         let text = String::from_utf8_lossy(&bytes);
-        let facts = a.extract(&SourceFile { path, text: &text });
+        let facts = a
+            .extract(&SourceFile { path, text: &text })
+            .with_context(|| format!("extracting {path} ({})", a.language().0))?;
         store.put(&fact_key(a, blob), &serde_json::to_vec(&facts)?)?;
         cached.insert(i, facts);
     }
@@ -315,8 +332,8 @@ pub fn load_snapshot(
         })
         .collect();
     let graph = assemble(tree, &files);
-    store.put(&snap_key(tree), &graph.to_bytes()?)?;
-    touch(store, tree)?;
+    store.put(&snap_key, &graph.to_bytes()?)?;
+    touch(store, &signature, tree)?;
     Ok(graph)
 }
 
@@ -327,24 +344,36 @@ fn recent(store: &dyn BytesStore) -> Result<Vec<String>> {
         .unwrap_or_default())
 }
 
-/// Moves `tree` to the front of the most-recently-used list.
-fn touch(store: &mut dyn BytesStore, tree: &str) -> Result<()> {
+/// Moves the snapshot to the front of the most-recently-used list, whose
+/// entries are `<signature>/<tree>`.
+fn touch(store: &mut dyn BytesStore, signature: &str, tree: &str) -> Result<()> {
+    let entry = format!("{signature}/{tree}");
     let mut list = recent(store)?;
-    if list.first().map(String::as_str) == Some(tree) {
+    if list.first() == Some(&entry) {
         return Ok(());
     }
-    list.retain(|t| t != tree);
-    list.insert(0, tree.to_string());
+    list.retain(|t| *t != entry);
+    list.insert(0, entry);
     store.put(RECENT_KEY, &serde_json::to_vec(&list)?)
 }
 
-/// Deletes cached snapshots except those in `keep` (trees referenced by
-/// active or queued leases) and the five most recently used. Returns how many
-/// were removed. Cached facts are content-addressed and are left alone.
+/// Deletes cached snapshots except those of the trees in `keep` (referenced
+/// by active or queued leases), under whichever adapter set built them, and
+/// the five most recently used. Returns how many were removed. Cached facts
+/// are content-addressed and are left alone.
 pub fn prune(store: &mut dyn BytesStore, keep: &[String]) -> Result<usize> {
     let mut list = recent(store)?;
     list.truncate(KEEP_RECENT);
-    let keep_key = |k: &str| list.iter().chain(keep).any(|t| k == snap_key(t));
+    let current = format!("snap/{SCHEMA_VERSION}/");
+    // Snapshots of an older schema match nothing and are removed.
+    let keep_key = |k: &str| {
+        k.strip_prefix(&current).is_some_and(|rest| {
+            list.iter().any(|entry| entry == rest)
+                || rest
+                    .split_once('/')
+                    .is_some_and(|(_, tree)| keep.iter().any(|t| t == tree))
+        })
+    };
     let mut removed = 0;
     for key in store.keys("snap/")? {
         if !keep_key(&key) {

@@ -11,6 +11,7 @@ concord-core.workspace = true
 concord-graph.workspace = true
 concord-lang-kotlin.workspace = true
 concord-lang-java.workspace = true
+concord-packs.workspace = true
 concord-store.workspace = true
 concord-verify.workspace = true
 serde.workspace = true
@@ -19,3 +20,13 @@ anyhow.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Test support only: a pack worker without a grammar, so the tests in
+# `tests/` get its path from `CARGO_BIN_EXE_concord-mcp-test-worker`. Cargo
+# sets that variable only for binaries of the package under test, so the
+# stub worker of `concord-packs` cannot be reached the same way from here.
+[[bin]]
+name = "concord-mcp-test-worker"
+path = "tests/support/worker.rs"
+test = false
+doc = false

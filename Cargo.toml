@@ -13,6 +13,8 @@ concord-core = { path = "crates/concord-core" }
 concord-graph = { path = "crates/concord-graph" }
 concord-lang-kotlin = { path = "crates/concord-lang-kotlin" }
 concord-lang-java = { path = "crates/concord-lang-java" }
+concord-lang-generic = { path = "crates/concord-lang-generic" }
+concord-packs = { path = "crates/concord-packs" }
 concord-store = { path = "crates/concord-store" }
 concord-verify = { path = "crates/concord-verify" }
 concord-mcp = { path = "crates/concord-mcp" }
@@ -27,6 +29,8 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 sha2 = "0.11.3"
 tempfile = "3.27.0"
+# Pack downloads only (`concord lang`). TLS through rustls, never native-tls.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 
 # Parser and grammars are pinned exactly: a grammar bump changes node kinds
 # and therefore contract hashes.

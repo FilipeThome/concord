@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
+use concord_core::LanguagePin;
 use concord_core::{
     ChangeKind, EdgeKind, GraphView, Intent, Mode, Policy, SymbolKey, SymbolKind, WriteDecl,
     impact_closure,
@@ -9,6 +10,7 @@ use concord_graph::{
 };
 use concord_lang_java::JavaAdapter;
 use concord_lang_kotlin::KotlinAdapter;
+use concord_packs::{Cache, Timeouts, adapters_for};
 use concord_store::{
     Coordinator, DeclareOutcome, ExtendOutcome, GraphStore, LeaseState, SqliteGraphStore,
     SqliteLeaseStore, Woken,
@@ -20,8 +22,65 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Adapters in priority order.
-const ADAPTERS: [&dyn LanguageAdapter; 3] = [&KotlinAdapter, &JavaAdapter, &ArtifactsAdapter];
+/// How this process runs language packs. Supplied by the program that opens
+/// the repository, because only that program knows whether it can act as a
+/// pack worker and which extractor it carries.
+#[derive(Debug, Clone, Default)]
+pub struct PackConfig {
+    /// Program started as `<exe> pack-worker --name .. --grammar .. --tags ..`.
+    /// `None`: this process cannot run packs, and a repository whose policy
+    /// pins one is refused rather than indexed without it.
+    pub worker_exe: Option<PathBuf>,
+    /// Version of the extractor inside the worker. It is part of every pack
+    /// fingerprint, so a new extractor never reuses cached facts.
+    pub extractor_version: u32,
+    pub timeouts: Timeouts,
+}
+
+/// The hand-written adapters, in priority order.
+pub fn builtin_adapters() -> Vec<Box<dyn LanguageAdapter>> {
+    vec![
+        Box::new(KotlinAdapter),
+        Box::new(JavaAdapter),
+        Box::new(ArtifactsAdapter),
+    ]
+}
+
+/// The built-in adapters followed by one adapter per pinned pack, or an
+/// error: a repository that pins a pack is never indexed without it. No
+/// worker is started here; each pack starts its own on its first file.
+fn build_adapters(
+    pins: &BTreeMap<String, LanguagePin>,
+    cache: &Cache,
+    packs: &PackConfig,
+) -> Result<Vec<Box<dyn LanguageAdapter>>> {
+    let mut adapters = builtin_adapters();
+    if pins.is_empty() {
+        return Ok(adapters);
+    }
+    let Some(worker_exe) = &packs.worker_exe else {
+        let names: Vec<String> = pins.keys().map(|n| format!("`{n}`")).collect();
+        bail!(
+            "concord.toml pins language pack {}, but the pack worker is unavailable \
+             in this process; run the `concord` command",
+            names.join(", ")
+        );
+    };
+    let pack_adapters = adapters_for(
+        pins,
+        cache,
+        worker_exe,
+        packs.extractor_version,
+        packs.timeouts,
+        &adapters,
+    )?;
+    adapters.extend(
+        pack_adapters
+            .into_iter()
+            .map(|a| Box::new(a) as Box<dyn LanguageAdapter>),
+    );
+    Ok(adapters)
+}
 
 /// Lets `concord-graph` persist through `concord-store` without either crate
 /// depending on the other.
@@ -43,10 +102,13 @@ impl BytesStore for Bridge {
 }
 
 /// Snapshots by tree id: memory first (the long-lived MCP process stays
-/// warm), then the on-disk cache, then a build from git.
+/// warm), then the on-disk cache, then a build from git. Warm graphs belong
+/// to `adapters`: whoever replaces the adapters clears them.
 struct Graphs {
     root: PathBuf,
     store: Bridge,
+    /// In priority order: the first adapter that handles a path takes it.
+    adapters: Vec<Box<dyn LanguageAdapter>>,
     warm: BTreeMap<String, Arc<Graph>>,
 }
 
@@ -55,7 +117,8 @@ impl Graphs {
         if let Some(g) = self.warm.get(tree) {
             return Ok(g.clone());
         }
-        let g = Arc::new(load_snapshot(&self.root, tree, &ADAPTERS, &mut self.store)?);
+        let adapters: Vec<&dyn LanguageAdapter> = self.adapters.iter().map(|a| &**a).collect();
+        let g = Arc::new(load_snapshot(&self.root, tree, &adapters, &mut self.store)?);
         self.warm.insert(tree.to_string(), g.clone());
         Ok(g)
     }
@@ -65,6 +128,13 @@ impl Graphs {
 pub struct Repo {
     root: PathBuf,
     policy: Policy,
+    /// Ref the policy is read from; `None` only before the first commit.
+    policy_ref: Option<String>,
+    /// Commit of `policy_ref` that `policy` and the adapters were read at.
+    policy_commit: Option<String>,
+    packs: PackConfig,
+    /// Verified pack files, `<state dir>/languages`.
+    pack_cache: Cache,
     coordinator: Coordinator<SqliteLeaseStore>,
     graphs: Graphs,
     /// Revision lookups without a git start per request.
@@ -213,38 +283,94 @@ impl Repo {
     /// State lives in `.concord/` next to the repository's shared `.git`
     /// directory, so agents in different work trees of one repository share
     /// one lease table. `CONCORD_DIR` overrides the location.
+    ///
+    /// This process runs no language packs: a policy that pins one is an
+    /// error. Use [`Repo::open_with`] to run them.
     pub fn open(dir: &Path) -> Result<Repo> {
+        Repo::open_with(dir, PackConfig::default())
+    }
+
+    /// Opens the repository containing `dir`, as [`Repo::open`], with the
+    /// language packs pinned at the policy ref run as `packs` says. A pinned
+    /// pack that cannot run (no worker, files missing from the cache) makes
+    /// this an error.
+    pub fn open_with(dir: &Path, packs: PackConfig) -> Result<Repo> {
         git::check_version()?;
         let root = git::repo_root(dir)?;
-        let state = match std::env::var_os("CONCORD_DIR") {
-            Some(d) => PathBuf::from(d),
-            None => {
-                let common = git::common_dir(&root)?;
-                match common.parent() {
-                    Some(main) if common.file_name().is_some_and(|n| n == ".git") => {
-                        main.join(".concord")
-                    }
-                    _ => common.join("concord"),
-                }
-            }
+        let state = state_dir_of(&root)?;
+        let mut resolver = git::Resolver::new(&root)?;
+        let policy_ref = select_policy_ref(&root)?;
+        let policy_commit = match &policy_ref {
+            Some(r) => Some(policy_commit(&mut resolver, r)?),
+            None => None,
         };
-        let policy = load_policy(&root)?;
+        let policy = read_policy(&root, policy_ref.as_deref(), policy_commit.as_deref())?;
+        let pack_cache = pack_cache_of(&state);
+        let adapters = build_adapters(&policy.languages, &pack_cache, &packs)?;
         Ok(Repo {
             coordinator: Coordinator::new(SqliteLeaseStore::open(&state.join("leases.db"))?),
             graphs: Graphs {
                 root: root.clone(),
                 store: Bridge(SqliteGraphStore::open(&state.join("graph.db"))?),
+                adapters,
                 warm: BTreeMap::new(),
             },
-            resolver: git::Resolver::new(&root)?,
+            resolver,
             root,
             policy,
+            policy_ref,
+            policy_commit,
+            packs,
+            pack_cache,
         })
     }
 
-    /// Policy from the committed `concord.toml` (see `load_policy`).
+    /// Policy from the committed `concord.toml` (see `select_policy_ref`),
+    /// as of the last operation or [`Repo::refresh`].
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+
+    /// Re-reads the policy if the policy ref moved since it was last read,
+    /// and rebuilds the adapters if the pinned language packs changed. Every
+    /// operation calls this first.
+    ///
+    /// A failure changes nothing and is returned: the next call tries again,
+    /// and no operation runs with a policy or adapters the ref no longer
+    /// holds.
+    pub fn refresh(&mut self) -> Result<()> {
+        let (policy_ref, commit) = match &self.policy_ref {
+            Some(r) => {
+                let commit = policy_commit(&mut self.resolver, r)?;
+                (Some(r.clone()), Some(commit))
+            }
+            // Without commits the work-tree file was read once; the first
+            // commit decides the ref.
+            None if self.resolver.commit_and_tree("HEAD").is_err() => (None, None),
+            None => {
+                let r = select_policy_ref(&self.root)?;
+                let commit = match &r {
+                    Some(r) => Some(policy_commit(&mut self.resolver, r)?),
+                    None => None,
+                };
+                (r, commit)
+            }
+        };
+        if policy_ref == self.policy_ref && commit == self.policy_commit {
+            return Ok(());
+        }
+        let policy = read_policy(&self.root, policy_ref.as_deref(), commit.as_deref())?;
+        // Same pins, same adapters: their warm graphs and running workers
+        // stay valid, and the ref moves on every merge.
+        if policy.languages != self.policy.languages {
+            self.graphs.adapters =
+                build_adapters(&policy.languages, &self.pack_cache, &self.packs)?;
+            self.graphs.warm.clear();
+        }
+        self.policy = policy;
+        self.policy_ref = policy_ref;
+        self.policy_commit = commit;
+        Ok(())
     }
 
     fn graph_at_rev(&mut self, rev: &str) -> Result<(String, String, Arc<Graph>)> {
@@ -256,6 +382,7 @@ impl Repo {
     /// Builds or updates the graph for a revision (default `HEAD`) and prunes
     /// snapshots no lease refers to.
     pub fn index(&mut self, rev: Option<&str>) -> Result<IndexReport> {
+        self.refresh()?;
         let (commit, tree, graph) = self.graph_at_rev(rev.unwrap_or("HEAD"))?;
         let mut keep = self.coordinator.referenced_trees()?;
         keep.push(tree.clone());
@@ -271,6 +398,7 @@ impl Repo {
 
     /// Submits an intent, resolved against the snapshot of its base commit.
     pub fn declare(&mut self, intent: &Intent) -> Result<DeclareOutcome> {
+        self.refresh()?;
         if intent.agent.trim().is_empty() {
             bail!("intent.agent must not be empty");
         }
@@ -284,6 +412,7 @@ impl Repo {
 
     /// Adds symbols to an active intent; the verdict covers the delta only.
     pub fn extend(&mut self, req: &ExtendRequest) -> Result<ExtendOutcome> {
+        self.refresh()?;
         let lease = self.coordinator.lease(&req.lease_id, now())?;
         let graph = self.graphs.at(&lease.tree)?;
         let mut writes = req.writes.clone();
@@ -304,6 +433,7 @@ impl Repo {
         lease_id: &str,
         ttl_seconds: Option<u64>,
     ) -> Result<HeartbeatResponse> {
+        self.refresh()?;
         let expires_at = self
             .coordinator
             .heartbeat(lease_id, ttl_seconds, &self.policy, now())?;
@@ -315,6 +445,7 @@ impl Repo {
 
     /// Ends an intent, merged or abandoned.
     pub fn release(&mut self, lease_id: &str) -> Result<ReleaseResponse> {
+        self.refresh()?;
         let woken = self.coordinator.release(lease_id, &self.policy, now())?;
         Ok(ReleaseResponse {
             lease_id: lease_id.to_string(),
@@ -324,6 +455,7 @@ impl Repo {
 
     /// Merge-time validation. An empty target means the policy's default.
     pub fn verify(&mut self, req: &VerifyRequest) -> Result<VerifyReport> {
+        self.refresh()?;
         let mut req = req.clone();
         if req.target.is_empty() {
             req.target = self.policy.verify.target.clone();
@@ -340,6 +472,7 @@ impl Repo {
 
     /// Active leases and the queue.
     pub fn status(&mut self) -> Result<StatusResponse> {
+        self.refresh()?;
         let t = now();
         let mut out = StatusResponse {
             now: t,
@@ -371,6 +504,7 @@ impl Repo {
     /// Explains the graph: what a pattern matches, callers, callees, impact
     /// closure, or who holds a symbol.
     pub fn query(&mut self, req: &QueryRequest) -> Result<QueryResponse> {
+        self.refresh()?;
         let (commit, _, graph) = self.graph_at_rev(req.rev.as_deref().unwrap_or("HEAD"))?;
         let matched = graph.resolve(&req.symbol);
         let describe = |key: &str| -> QueryRow {
@@ -464,6 +598,7 @@ impl Repo {
 
     /// Commit-hook check of the staged changes against a lease.
     pub fn pre_commit(&mut self, lease: Option<&str>, token: Option<u64>) -> Result<StagedReport> {
+        self.refresh()?;
         let head = match git::resolve_commit(&self.root, "HEAD") {
             Ok(commit) => self.graphs.at(&git::tree_of(&self.root, &commit)?)?,
             // First commit of a repository: everything is new.
@@ -489,17 +624,18 @@ impl Repo {
 /// Git config key naming the ref that `concord.toml` is read from.
 const POLICY_REF_KEY: &str = "concord.policyRef";
 
-/// Loads the policy from a committed `concord.toml`.
+/// Chooses the ref the policy, and with it the pinned language packs, is
+/// read from.
 ///
-/// Every agent must work under the same thresholds, so the file is read from
-/// one shared ref, never from an uncommitted edit and never from whichever
-/// branch an agent has checked out. The ref is `CONCORD_POLICY_REF`, or the
-/// git config key `concord.policyRef`, or `main`, `master` or `origin/HEAD`,
-/// whichever exists first. In a repository with none of these, the branch
-/// checked out at the first call is recorded in `concord.policyRef`, which
-/// all work trees share. Only a repository without commits reads the
-/// work-tree file.
-fn load_policy(root: &Path) -> Result<Policy> {
+/// Every agent must work under the same thresholds and the same adapters, so
+/// `concord.toml` is read from one shared ref, never from an uncommitted edit
+/// and never from whichever branch an agent has checked out. The ref is
+/// `CONCORD_POLICY_REF`, or the git config key `concord.policyRef`, or
+/// `main`, `master` or `origin/HEAD`, whichever exists first. In a
+/// repository with none of these, the branch checked out at the first call
+/// is recorded in `concord.policyRef`, which all work trees share. `None`
+/// only in a repository without commits, which reads the work-tree file.
+fn select_policy_ref(root: &Path) -> Result<Option<String>> {
     let resolves = |r: &str| git::resolve_commit(root, r).is_ok();
     let named = |source: &str, r: String| -> Result<Option<String>> {
         git::resolve_commit(root, &r).with_context(|| format!("{source}={r}"))?;
@@ -508,7 +644,7 @@ fn load_policy(root: &Path) -> Result<Policy> {
     let from_env = std::env::var("CONCORD_POLICY_REF")
         .ok()
         .filter(|r| !r.is_empty());
-    let policy_ref = if let Some(r) = from_env {
+    Ok(if let Some(r) = from_env {
         named("CONCORD_POLICY_REF", r)?
     } else if let Some(r) = git::config_get(root, POLICY_REF_KEY)?.filter(|r| !r.is_empty()) {
         named(POLICY_REF_KEY, r)?
@@ -526,13 +662,73 @@ fn load_policy(root: &Path) -> Result<Policy> {
             "cannot tell which branch holds the policy: \
              run `git config {POLICY_REF_KEY} <branch>` or set CONCORD_POLICY_REF"
         );
-    };
-    let (text, origin) = match policy_ref {
-        Some(r) => (
-            git::show_file(root, &r, "concord.toml")?,
-            format!("concord.toml at {r}"),
-        ),
+    })
+}
+
+/// Concord's state directory for the repository whose root is `root`:
+/// `CONCORD_DIR`, else `.concord/` beside the shared `.git` directory.
+fn state_dir_of(root: &Path) -> Result<PathBuf> {
+    Ok(match std::env::var_os("CONCORD_DIR") {
+        Some(d) => PathBuf::from(d),
         None => {
+            let common = git::common_dir(root)?;
+            match common.parent() {
+                Some(main) if common.file_name().is_some_and(|n| n == ".git") => {
+                    main.join(".concord")
+                }
+                _ => common.join("concord"),
+            }
+        }
+    })
+}
+
+/// The pack cache inside a state directory.
+fn pack_cache_of(state: &Path) -> Cache {
+    Cache::new(state.join("languages"))
+}
+
+/// The verified language-pack cache of the repository containing `dir`,
+/// the one [`Repo::open_with`] reads pinned packs from. Opens no database.
+pub fn pack_cache(dir: &Path) -> Result<Cache> {
+    let root = git::repo_root(dir)?;
+    Ok(pack_cache_of(&state_dir_of(&root)?))
+}
+
+/// The policy as committed on the policy ref of the repository containing
+/// `dir`, the one [`Repo::open_with`] reads; the work-tree file only before
+/// the first commit. Opens no database and builds no adapter, so it works
+/// while a pinned pack is still missing from the cache.
+pub fn committed_policy(dir: &Path) -> Result<Policy> {
+    git::check_version()?;
+    let root = git::repo_root(dir)?;
+    let mut resolver = git::Resolver::new(&root)?;
+    let policy_ref = select_policy_ref(&root)?;
+    let commit = match &policy_ref {
+        Some(r) => Some(policy_commit(&mut resolver, r)?),
+        None => None,
+    };
+    read_policy(&root, policy_ref.as_deref(), commit.as_deref())
+}
+
+/// Commit the policy ref points at now. A ref that no longer resolves is an
+/// error: the policy it held cannot be assumed to still apply.
+fn policy_commit(resolver: &mut git::Resolver, policy_ref: &str) -> Result<String> {
+    let (commit, _) = resolver
+        .commit_and_tree(policy_ref)
+        .with_context(|| format!("policy ref `{policy_ref}`"))?;
+    Ok(commit)
+}
+
+/// Reads `concord.toml` at `commit` of `policy_ref`, or from the work tree
+/// when there is no commit yet. A missing file is the default policy.
+fn read_policy(root: &Path, policy_ref: Option<&str>, commit: Option<&str>) -> Result<Policy> {
+    let (text, origin) = match (policy_ref, commit) {
+        (Some(r), Some(c)) => (
+            git::show_file(root, c, "concord.toml")?,
+            format!("concord.toml at {r} ({c})"),
+        ),
+        (Some(r), None) => bail!("policy ref `{r}` has no commit"),
+        (None, _) => {
             let path = root.join("concord.toml");
             let text = match std::fs::read_to_string(&path) {
                 Ok(t) => Some(t),

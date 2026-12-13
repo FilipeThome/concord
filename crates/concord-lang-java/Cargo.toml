@@ -11,3 +11,4 @@ concord-core.workspace = true
 concord-graph.workspace = true
 tree-sitter.workspace = true
 tree-sitter-java.workspace = true
+anyhow.workspace = true

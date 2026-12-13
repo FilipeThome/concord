@@ -1,0 +1,7 @@
+# tree-sitter's `wasm` feature links wasmtime's C API statically. On Windows
+# MSVC its C code must be compiled with LIBWASM_STATIC, otherwise the wasm
+# imports are declared `dllimport` and `WasmStore::new` segfaults (upstream
+# issue tree-sitter#6155). After changing this, run `cargo clean -p tree-sitter`.
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "-DLIBWASM_STATIC"
+CFLAGS_aarch64_pc_windows_msvc = "-DLIBWASM_STATIC"

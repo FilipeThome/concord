@@ -308,8 +308,8 @@ impl<S: LeaseStore> Coordinator<S> {
     /// when a later lease (one whose token is greater than the presented
     /// one; tokens are strictly increasing, so never equal) holds one of
     /// `symbols` in a way that conflicts under the blocking rules. A later
-    /// lease that is merely compatible (a reader next to a body writer) does
-    /// not cause rejection.
+    /// lease that is merely compatible (a reader next to a body writer, or
+    /// two writers of members of one class) does not cause rejection.
     pub fn check_fencing(
         &mut self,
         lease_id: &str,
@@ -338,13 +338,20 @@ impl<S: LeaseStore> Coordinator<S> {
                 if other.fencing_token <= token {
                     continue;
                 }
-                // A symbol written without being declared counts as a body write.
+                // A symbol written without being declared counts as a body
+                // write. A file or class this lease does not hold changes
+                // whenever something inside it does, and `symbols` names
+                // that member too, so it is checked there: meeting another
+                // lease's inside hold on the container is no conflict.
                 let mut holds: Vec<(Mode, Option<ChangeKind>)> = mine
                     .iter()
                     .filter(|r| r.symbol == other.symbol)
                     .map(|r| (r.mode, r.change))
                     .collect();
                 if holds.is_empty() {
+                    if other.mode == Mode::Inside {
+                        continue;
+                    }
                     holds.push((Mode::WriteBody, Some(ChangeKind::Body)));
                 }
                 if holds

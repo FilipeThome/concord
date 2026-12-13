@@ -89,6 +89,9 @@ pub enum PlanError {
 /// * An `add` write that matches nothing is kept as a literal key.
 /// * Any other pattern that matches nothing is an error.
 /// * A file or class expands to the symbols it contains and keeps its own key.
+/// * Every write also holds its containers (in `inside`), so that another
+///   agent writing the whole file or class meets it even when the symbol is
+///   new or became visible after that agent planned.
 pub fn plan(
     intent: &Intent,
     g: &dyn GraphView,
@@ -126,6 +129,12 @@ pub fn plan(
             put(&mut r, k, w.change);
         }
     }
+    r.inside = r
+        .writes
+        .keys()
+        .flat_map(|k| g.containers(k))
+        .filter(|c| !r.writes.contains_key(c))
+        .collect();
     for pattern in &intent.reads {
         let keys = g.resolve(pattern);
         if keys.is_empty() {
@@ -154,8 +163,10 @@ pub fn plan(
 }
 
 /// True when two holds on the same symbol conflict under the four blocking
-/// rules. The advisory `closure_read` rule is not one of them. Closure rows
-/// carry no change kind.
+/// rules. The advisory `closure_read` rule is not one of them. Closure and
+/// inside rows carry no change kind. A write of a container meets every
+/// write inside it, so an inside hold conflicts with a write and with
+/// nothing else: writers of two members of one class run in parallel.
 pub fn modes_conflict(a: (Mode, Option<ChangeKind>), b: (Mode, Option<ChangeKind>)) -> bool {
     let write = |m: Mode| matches!(m, Mode::WriteBody | Mode::WriteContract);
     let contract = |(m, c): (Mode, Option<ChangeKind>)| {
@@ -166,6 +177,7 @@ pub fn modes_conflict(a: (Mode, Option<ChangeKind>), b: (Mode, Option<ChangeKind
         (x, Mode::Read) if write(x) => contract(a),
         (Mode::Read, y) if write(y) => contract(b),
         (x, Mode::Closure) | (Mode::Closure, x) if write(x) => true,
+        (x, Mode::Inside) | (Mode::Inside, x) if write(x) => true,
         _ => false,
     }
 }
@@ -239,6 +251,14 @@ pub fn decide(r: &ResolvedIntent, leases: &LeaseTable, policy: &Policy, now: i64
                     format!("{other}.reads({s}) <- {me}.contract"),
                 ),
                 Mode::Read => {}
+                Mode::Inside => hit(
+                    row,
+                    Rule::WriteWrite,
+                    w.write_write,
+                    1.0,
+                    None,
+                    format!("{me}.writes({s}) <-> {other}.writes(inside {s})"),
+                ),
                 Mode::Closure => {
                     let path = row.path.clone().unwrap_or(Path {
                         symbols: vec![s.clone()],
@@ -254,6 +274,23 @@ pub fn decide(r: &ResolvedIntent, leases: &LeaseTable, policy: &Policy, now: i64
                         text,
                     );
                 }
+            }
+        }
+    }
+    // A write inside a container another lease writes: the reverse of the
+    // `Mode::Inside` arm above.
+    for s in &r.inside {
+        for row in leases.rows_for(s).iter().filter(live) {
+            if row.is_write() {
+                let other = row.agent.as_str();
+                hit(
+                    row,
+                    Rule::WriteWrite,
+                    w.write_write,
+                    1.0,
+                    None,
+                    format!("{me}.writes(inside {s}) <-> {other}.writes({s})"),
+                );
             }
         }
     }
@@ -445,6 +482,29 @@ mod tests {
         }
         fn dependents(&self, symbol: &str) -> Vec<(SymbolKey, EdgeKind, f64)> {
             self.rev.get(symbol).cloned().unwrap_or_default()
+        }
+        /// Ancestors through `inside`; an unknown `owner#member` starts at
+        /// its owner.
+        fn containers(&self, key: &str) -> Vec<SymbolKey> {
+            let known = |k: &str| self.symbols.iter().any(|s| s == k);
+            let mut out = std::collections::BTreeSet::new();
+            let mut todo: Vec<String> = Vec::new();
+            if known(key) {
+                todo.push(key.into());
+            } else if let Some((owner, _)) = key.split('(').next().and_then(|h| h.rsplit_once('#'))
+                && known(owner)
+            {
+                out.insert(owner.to_string());
+                todo.push(owner.into());
+            }
+            while let Some(k) = todo.pop() {
+                for (container, kids) in &self.inside {
+                    if kids.contains(&k) && out.insert(container.clone()) {
+                        todo.push(container.clone());
+                    }
+                }
+            }
+            out.into_iter().collect()
         }
     }
 
@@ -914,11 +974,117 @@ mod tests {
         let wc = (Mode::WriteContract, Some(ChangeKind::Contract));
         let rd = (Mode::Read, None);
         let cl = (Mode::Closure, None);
+        let ins = (Mode::Inside, None);
         assert!(modes_conflict(wb, wb) && modes_conflict(wb, wc) && modes_conflict(wc, wc));
         assert!(!modes_conflict(wb, rd) && !modes_conflict(rd, wb));
         assert!(modes_conflict(wc, rd) && modes_conflict(rd, wc));
         assert!(modes_conflict(wb, cl) && modes_conflict(cl, wc));
         assert!(!modes_conflict(rd, rd) && !modes_conflict(rd, cl) && !modes_conflict(cl, cl));
+        assert!(modes_conflict(ins, wb) && modes_conflict(wb, ins));
+        assert!(modes_conflict(ins, wc) && modes_conflict(wc, ins));
+        for other in [ins, rd, cl] {
+            assert!(!modes_conflict(ins, other) && !modes_conflict(other, ins));
+        }
+        assert_eq!(Mode::parse(Mode::Inside.as_str()), Some(Mode::Inside));
+    }
+
+    const SERVICE: &str = "kotlin:shop.OrderService";
+    const SERVICE_KT: &str = "file:src/OrderService.kt";
+
+    /// The shop with CHARGE and REFUND inside the class, inside its file.
+    fn nested() -> G {
+        shop()
+            .sym(SERVICE_KT)
+            .sym(SERVICE)
+            .inside(SERVICE_KT, SERVICE)
+            .inside(SERVICE, CHARGE)
+            .inside(SERVICE, REFUND)
+    }
+
+    /// A member added to a class another lease writes as a whole, or to the
+    /// file of that class, is not in the other lease's expansion; the
+    /// containers it is added to are. Blocks whichever comes second, for
+    /// every write kind of the container.
+    #[test]
+    fn adding_a_member_inside_a_held_file_or_class_blocks_both_ways() {
+        let g = nested();
+        let new = "kotlin:shop.OrderService#void(Money)";
+        let add = intent("B", &[(new, ChangeKind::Add)], &[]);
+        let planned = plan(&add, &g, &Policy::default()).unwrap();
+        assert_eq!(
+            planned.inside.iter().collect::<Vec<_>>(),
+            [SERVICE_KT, SERVICE]
+        );
+        for container in [SERVICE_KT, SERVICE] {
+            for change in [ChangeKind::Body, ChangeKind::Contract, ChangeKind::Delete] {
+                let held = intent("A", &[(container, change)], &[]);
+                for (first, second) in [(&held, &add), (&add, &held)] {
+                    let Verdict::Block { conflicts, .. } = verdict(&g, first, second) else {
+                        panic!("{container} {change:?}: expected a block");
+                    };
+                    let hit = &conflicts[0];
+                    assert_eq!(hit.rule, Rule::WriteWrite);
+                    assert!(hit.symbol == SERVICE_KT || hit.symbol == SERVICE);
+                    assert_eq!((hit.confidence, hit.severity), (1.0, 1.0));
+                }
+            }
+        }
+        let Verdict::Block { conflicts, .. } =
+            verdict(&g, &intent("A", &[(SERVICE, ChangeKind::Body)], &[]), &add)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            conflicts[0].explanation,
+            format!("B.writes(inside {SERVICE}) <-> A.writes({SERVICE})")
+        );
+    }
+
+    /// The same for a member that exists in the graph but not in the
+    /// held lease: it became visible after that lease was planned.
+    #[test]
+    fn a_member_unknown_when_the_class_was_held_is_still_covered() {
+        let before = shop().sym(SERVICE).inside(SERVICE, CHARGE);
+        let after = nested();
+        let held = plan(
+            &intent("A", &[(SERVICE, ChangeKind::Body)], &[]),
+            &before,
+            &Policy::default(),
+        )
+        .unwrap();
+        assert!(!held.writes.contains_key(REFUND));
+        let table = LeaseTable::from_rows(held.lease_rows("lease-1", 1, 1000));
+        let b = intent("B", &[(REFUND, ChangeKind::Body)], &[]);
+        let v = admit(&b, &after, &table, &Policy::default(), 0).unwrap();
+        assert_eq!(blocking_rule(&v), Rule::WriteWrite);
+    }
+
+    /// Two writers of members of one class (or one file) hold the same
+    /// containers and still run in parallel; so does a reader of the class.
+    #[test]
+    fn writes_to_sibling_members_run_in_parallel() {
+        let g = nested();
+        let a = intent("A", &[(CHARGE, ChangeKind::Contract)], &[]);
+        let b = intent("B", &[(REFUND, ChangeKind::Body)], &[]);
+        let c = intent(
+            "C",
+            &[("kotlin:shop.OrderService#void(Money)", ChangeKind::Add)],
+            &[],
+        );
+        for (x, y) in [(&a, &b), (&b, &a), (&a, &c), (&c, &b)] {
+            assert_eq!(verdict(&g, x, y), Verdict::Admit);
+        }
+        let reader = intent("R", &[(PAY, ChangeKind::Body)], &[SERVICE]);
+        assert_eq!(verdict(&g, &b, &reader), Verdict::Admit);
+        assert_eq!(verdict(&g, &reader, &b), Verdict::Admit);
+        // A container the intent writes itself is not also held inside.
+        let r = plan(
+            &intent("A", &[(SERVICE, ChangeKind::Body)], &[]),
+            &g,
+            &Policy::default(),
+        )
+        .unwrap();
+        assert_eq!(r.inside.iter().collect::<Vec<_>>(), [SERVICE_KT]);
     }
 
     #[test]

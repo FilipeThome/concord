@@ -31,6 +31,44 @@ impl GraphView for Shop {
             Vec::new()
         }
     }
+    fn containers(&self, _: &str) -> Vec<SymbolKey> {
+        Vec::new()
+    }
+}
+
+const SERVICE: &str = "kotlin:shop.OrderService";
+const VOID: &str = "kotlin:shop.OrderService#void()";
+const AUDIT: &str = "kotlin:shop.OrderService#audit()";
+
+/// Shop with CHARGE and REFUND inside the class SERVICE. Members SERVICE
+/// does not have yet (VOID, AUDIT) sit in it too.
+struct Nested;
+
+impl GraphView for Nested {
+    fn resolve(&self, pattern: &str) -> Vec<SymbolKey> {
+        if pattern == SERVICE {
+            vec![SERVICE.into()]
+        } else {
+            Shop.resolve(pattern)
+        }
+    }
+    fn contained(&self, symbol: &str) -> Vec<SymbolKey> {
+        if symbol == SERVICE {
+            vec![CHARGE.into(), REFUND.into()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn dependents(&self, symbol: &str) -> Vec<(SymbolKey, EdgeKind, f64)> {
+        Shop.dependents(symbol)
+    }
+    fn containers(&self, key: &str) -> Vec<SymbolKey> {
+        if key.starts_with("kotlin:shop.OrderService#") {
+            vec![SERVICE.into()]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 fn intent(agent: &str, writes: &[(&str, ChangeKind)], reads: &[&str]) -> Intent {
@@ -492,6 +530,84 @@ fn fencing_rejects_an_older_token_under_a_newer_conflicting_lease() {
     assert!(err.to_string().contains("held by newer lease"), "{err}");
     c.check_fencing(b.lease_id.as_deref().unwrap(), 2, &keys(&[CHARGE, PAY]), 1)
         .unwrap();
+}
+
+/// A queued write of a whole class waits for a member added inside it, and
+/// a queued `add` inside a class waits for the writer of that class.
+#[test]
+fn the_queue_wakes_across_a_class_and_the_members_added_inside_it() {
+    let mut c = coordinator();
+    let declare = |c: &mut Coordinator<SqliteLeaseStore>, i: Intent, now: i64| {
+        c.declare(&i, "t", &Nested, &P(), now).unwrap()
+    };
+    let a = declare(&mut c, intent("A", &[(SERVICE, ChangeKind::Body)], &[]), 0);
+    let b = declare(
+        &mut c,
+        queued(intent("B", &[(VOID, ChangeKind::Add)], &[])),
+        1,
+    );
+    let Verdict::Block { conflicts, .. } = &b.verdict else {
+        panic!("expected a block");
+    };
+    assert_eq!(
+        (conflicts[0].rule, conflicts[0].symbol.as_str()),
+        (Rule::WriteWrite, SERVICE)
+    );
+    // A sibling member of B's runs beside B once A is gone.
+    let woken = c.release(a.lease_id.as_deref().unwrap(), &P(), 2).unwrap();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].lease_id, b.lease_id.clone().unwrap());
+    let sibling = declare(&mut c, intent("S", &[(CHARGE, ChangeKind::Body)], &[]), 3);
+    assert_eq!(sibling.verdict, Verdict::Admit);
+    c.release(sibling.lease_id.as_deref().unwrap(), &P(), 4)
+        .unwrap();
+
+    let d = declare(
+        &mut c,
+        queued(intent("D", &[(SERVICE, ChangeKind::Body)], &[])),
+        5,
+    );
+    assert_eq!(d.state, Some(LeaseState::Queued));
+    let woken = c.release(b.lease_id.as_deref().unwrap(), &P(), 6).unwrap();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].lease_id, d.lease_id.unwrap());
+}
+
+/// Holds inside a class meet a write of the class at the commit gate in
+/// both orders; writers of two members, and a commit that changes a class
+/// it does not hold, do not.
+#[test]
+fn fencing_checks_inside_holds_against_writes_of_their_container() {
+    // Write-write only warns, so the conflicting leases can coexist.
+    let mut lenient = Policy::default();
+    lenient.weights.write_write = 0.5;
+    let mut c = coordinator();
+    let declare = |c: &mut Coordinator<SqliteLeaseStore>, i: Intent| {
+        let out = c.declare(&i, "t", &Nested, &lenient, 0).unwrap();
+        (out.lease_id.unwrap(), out.fencing_token.unwrap())
+    };
+    let fencing = |c: &mut Coordinator<SqliteLeaseStore>, lease: &(String, u64), s: &[&str]| {
+        c.check_fencing(&lease.0, lease.1, &keys(s), 1)
+    };
+    let other = declare(&mut c, intent("X", &[(PAY, ChangeKind::Body)], &[]));
+    let charge = declare(&mut c, intent("A", &[(CHARGE, ChangeKind::Body)], &[]));
+    let added = declare(&mut c, intent("B", &[(VOID, ChangeKind::Add)], &[]));
+    // X changes SERVICE without holding it; its members are checked instead.
+    fencing(&mut c, &other, &[PAY, SERVICE]).unwrap();
+    // Two members of one class.
+    fencing(&mut c, &charge, &[CHARGE, SERVICE]).unwrap();
+
+    let class = declare(&mut c, intent("C", &[(SERVICE, ChangeKind::Body)], &[]));
+    let later = declare(&mut c, intent("D", &[(AUDIT, ChangeKind::Add)], &[]));
+    assert_eq!((added.1, class.1, later.1), (3, 4, 5));
+    // B's add inside SERVICE, under the newer writer of SERVICE.
+    let err = fencing(&mut c, &added, &[VOID, SERVICE]).unwrap_err();
+    assert!(err.to_string().contains(&class.0), "{err}");
+    // C's write of SERVICE, under the newer add inside it.
+    let err = fencing(&mut c, &class, &[SERVICE]).unwrap_err();
+    assert!(err.to_string().contains(&later.0), "{err}");
+    // D is the newest lease: nothing newer can reject it.
+    fencing(&mut c, &later, &[AUDIT, SERVICE]).unwrap();
 }
 
 #[test]

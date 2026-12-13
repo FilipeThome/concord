@@ -1,0 +1,18 @@
+[package]
+name = "concord-packs"
+description = "Concord language packs: built-in list, verified cache, worker protocol and adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+concord-core.workspace = true
+concord-graph.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

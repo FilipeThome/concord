@@ -18,6 +18,12 @@ its limits are in [skills/concord/references/guide.md](skills/concord/references
 - git 2.38 or later on `PATH`
 - Optional: [Mergiraf](https://mergiraf.org) on `PATH`; `concord hooks install`
   then configures it as the merge driver for Kotlin and Java
+- A C compiler (tree-sitter and its WebAssembly runtime are built from C)
+- Windows (MSVC): tree-sitter's C code must be compiled with
+  `-DLIBWASM_STATIC`, or loading a language pack crashes. The repository's
+  `.cargo/config.toml` sets it, so build from a checkout. `cargo install --git`
+  does not read that file: set `CFLAGS_x86_64_pc_windows_msvc=-DLIBWASM_STATIC`
+  (or the `aarch64` variant) in the environment first.
 
 ## Build and test
 
@@ -45,6 +51,39 @@ MCP client configuration:
 ```json
 { "mcpServers": { "concord": { "command": "concord", "args": ["mcp"] } } }
 ```
+
+## Language packs
+
+Kotlin and Java have hand-written adapters. Any other language with a
+tree-sitter grammar can be added as a *language pack*: the grammar compiled to
+WebAssembly plus its `tags.scm` query, both pinned by SHA-256 in
+`concord.toml`.
+
+```sh
+concord lang list                          # built-in packs; pinned packs and whether they are installed
+concord lang add python                    # a built-in pack: download, verify, pin in concord.toml
+concord lang add python --from <dir>       # the same from files named by their SHA-256, offline
+concord lang add mylang --grammar https://example.com/mylang.wasm \
+    --tags https://example.com/tags.scm --ext .my   # a custom pack: hashes computed and printed
+concord lang sync                          # install every pack pinned at the policy ref
+concord lang sync --from <dir>             # the same from a directory, without network
+```
+
+Built-in packs: python, go, rust, javascript, typescript, tsx, c, cpp,
+c_sharp, ruby, php.
+
+`lang add` writes `[languages.<name>]` into the work-tree `concord.toml`. The
+pack is inert until that file is committed on the policy ref (usually `main`);
+then every machine runs `concord lang sync`. A repository that pins a pack
+which is not installed is refused rather than indexed without it.
+
+Downloads happen only in `lang add` and `lang sync`: `https` only, at most 3
+redirects (each re-checked), connect, read and total timeouts, at most 16 MiB
+per grammar and 256 KiB per tags query, `User-Agent: concord/<version>` and no
+other identifying header. A grammar is only ever parsed inside a
+`concord pack-worker` child process that is killed when it is too slow.
+How packs change what agents see is in
+[skills/concord/references/guide.md](skills/concord/references/guide.md).
 
 ## Agent skill
 
@@ -74,10 +113,12 @@ skills directory.
 | `concord-core` | Intents, conflict rules, impact closure, policy. No I/O. |
 | `concord-graph` | Symbol graph, snapshots per git tree, git access. |
 | `concord-lang-kotlin`, `concord-lang-java` | Symbol and reference extraction with tree-sitter. |
+| `concord-lang-generic` | Extraction for any tree-sitter WebAssembly grammar and tags query. |
+| `concord-packs` | Built-in pack list, verified pack cache, worker protocol and pack adapter. |
 | `concord-store` | Leases, fencing tokens and the graph cache in SQLite. |
 | `concord-verify` | Merge-time check: trial merge, scope audit, semantic conflicts. |
 | `concord-mcp` | The operations and the MCP stdio server. |
-| `concord-cli` | The `concord` binary, the git hooks and the skill installer. |
+| `concord-cli` | The `concord` binary, the git hooks, the skill installer, pack downloads and the pack worker. |
 
 Languages: Kotlin and Java, plus Gradle and Maven dependencies and Flyway
-migrations.
+migrations, plus any language pinned as a language pack.

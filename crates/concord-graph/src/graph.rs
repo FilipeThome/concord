@@ -18,6 +18,9 @@ pub struct Graph {
     keys: Vec<SymbolKey>,
     fwd: Vec<Adjacent>,
     rev: Vec<Adjacent>,
+    /// Direct containers of each contained symbol; the reverse of the
+    /// index's children. A key declared in two files has two.
+    parents: BTreeMap<SymbolKey, Vec<SymbolKey>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +57,15 @@ impl Graph {
         fwd.iter_mut()
             .chain(rev.iter_mut())
             .for_each(|l| l.sort_by(order));
+        let mut parents: BTreeMap<SymbolKey, Vec<SymbolKey>> = BTreeMap::new();
+        for (container, kids) in index.all_children() {
+            for k in kids {
+                parents
+                    .entry(k.clone())
+                    .or_default()
+                    .push(container.clone());
+            }
+        }
         Graph {
             tree,
             index,
@@ -61,6 +73,19 @@ impl Graph {
             keys,
             fwd,
             rev,
+            parents,
+        }
+    }
+
+    /// Every container of `key` at any depth, sorted.
+    fn ancestors(&self, key: &str, out: &mut BTreeSet<SymbolKey>) {
+        let mut stack: Vec<&str> = vec![key];
+        while let Some(k) = stack.pop() {
+            for p in self.parents.get(k).map(Vec::as_slice).unwrap_or(&[]) {
+                if out.insert(p.clone()) {
+                    stack.push(p);
+                }
+            }
         }
     }
 
@@ -141,6 +166,24 @@ impl GraphView for Graph {
     fn dependents(&self, symbol: &str) -> Vec<(SymbolKey, EdgeKind, f64)> {
         self.dependents_of(symbol)
     }
+
+    fn containers(&self, key: &str) -> Vec<SymbolKey> {
+        let mut out = BTreeSet::new();
+        if self.index.contains(key) {
+            self.ancestors(key, &mut out);
+        } else if let Some(owner) = owner_of(key).filter(|o| self.index.contains(o)) {
+            out.insert(owner.to_string());
+            self.ancestors(owner, &mut out);
+        }
+        out.into_iter().collect()
+    }
+}
+
+/// `kotlin:a.Foo` for `kotlin:a.Foo#bar(Int)`: the owner of a member key,
+/// read before any parameter list. `None` for a key with no member part.
+fn owner_of(key: &str) -> Option<&str> {
+    let head = key.split_once('(').map_or(key, |(h, _)| h);
+    head.rsplit_once('#').map(|(owner, _)| owner)
 }
 
 /// One symbol that differs between two snapshots.

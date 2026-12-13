@@ -2,10 +2,14 @@ use crate::index::SymbolIndex;
 use concord_core::{ChangeKind, Edge, SymbolKey, SymbolKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 /// Short stable name of a language adapter, also the symbol key prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LanguageId(pub &'static str);
+///
+/// Built-in adapters borrow a literal; a language pack owns the name read
+/// from the policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageId(pub Cow<'static, str>);
 
 /// One file handed to an adapter.
 pub struct SourceFile<'a> {
@@ -123,10 +127,26 @@ pub trait LanguageAdapter: Send + Sync {
     fn language(&self) -> LanguageId;
     /// Bump when extraction output changes, to invalidate cached facts.
     fn version(&self) -> u32;
+    /// Identity of everything the extraction output depends on. Cached facts
+    /// are keyed by it and it is part of the snapshot signature, so two
+    /// adapters of one language with different fingerprints never share a
+    /// cache entry. An adapter whose output depends on more than its version
+    /// (a grammar, a query) overrides this.
+    fn fingerprint(&self) -> String {
+        self.version().to_string()
+    }
+    /// File extensions claimed through configuration, part of the snapshot
+    /// signature: the same extractor on a different set of files builds a
+    /// different graph. Adapters with a fixed file set leave this empty.
+    fn extensions(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Whether this adapter extracts the file at `path`.
     fn handles(&self, path: &str) -> bool;
-    /// Symbols, raw references and hashes of one file.
-    fn extract(&self, file: &SourceFile) -> FileFacts;
+    /// Symbols, raw references and hashes of one file. An error means the
+    /// file could not be extracted at all; it is never cached and never
+    /// replaced by partial facts.
+    fn extract(&self, file: &SourceFile) -> anyhow::Result<FileFacts>;
     /// Cross-file edges with confidence.
     fn resolve(&self, ctx: &FileContext, refs: &[RawRef], index: &SymbolIndex) -> Vec<Edge>;
     /// Body or contract, for a symbol present before and after.

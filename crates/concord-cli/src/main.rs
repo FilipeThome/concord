@@ -1,10 +1,11 @@
 //! `concord`: index, declare, extend, heartbeat, release, status, why, query,
-//! verify, mcp, git hooks and the agent skill.
+//! verify, mcp, git hooks, the agent skill and language packs.
 //!
 //! Exit status: 0 on success, 2 when the answer is "no" (a blocked intent, a
 //! failed verification, a rejected commit), 1 on errors.
 
 mod hooks;
+mod lang;
 mod skill;
 
 use anyhow::{Context, Result, bail};
@@ -119,6 +120,57 @@ enum Cmd {
         #[command(subcommand)]
         which: HookCmd,
     },
+    /// Manage language packs: tree-sitter grammars pinned in concord.toml.
+    Lang {
+        #[command(subcommand)]
+        action: LangCmd,
+    },
+    /// Internal: parses files of one language pack for a concord process.
+    #[command(hide = true)]
+    PackWorker {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        grammar: PathBuf,
+        #[arg(long)]
+        tags: PathBuf,
+        /// SHA-256 the grammar's bytes must have when the worker reads them.
+        #[arg(long)]
+        grammar_sha256: String,
+        /// SHA-256 the tags query's bytes must have when the worker reads them.
+        #[arg(long)]
+        tags_sha256: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum LangCmd {
+    /// Pin a built-in pack, or a custom one with --grammar, --tags and --ext,
+    /// in the work-tree concord.toml. Inert until committed on the policy ref.
+    Add {
+        name: String,
+        /// `https` URL of the grammar compiled to WebAssembly (custom pack).
+        #[arg(long, value_name = "URL", requires_all = ["tags", "extensions"])]
+        grammar: Option<String>,
+        /// `https` URL of the tags query (custom pack).
+        #[arg(long, value_name = "URL", requires_all = ["grammar", "extensions"])]
+        tags: Option<String>,
+        /// File extension the pack claims, with the dot (custom pack).
+        #[arg(long = "ext", value_name = ".EXT", requires_all = ["grammar", "tags"])]
+        extensions: Vec<String>,
+        /// Take a built-in pack's files from DIR, named by their SHA-256,
+        /// instead of downloading them.
+        #[arg(long, value_name = "DIR", conflicts_with = "grammar")]
+        from: Option<PathBuf>,
+    },
+    /// Install every pack pinned at the policy ref into the verified cache.
+    Sync {
+        /// Take the files from DIR, named by their SHA-256; no network.
+        #[arg(long, value_name = "DIR")]
+        from: Option<PathBuf>,
+    },
+    /// Built-in packs, and pinned packs with whether they are installed.
+    List,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -211,9 +263,53 @@ fn run(cli: Cli) -> Result<u8> {
             print(&skill::install(&dir, &options)?)?;
             return Ok(0);
         }
+        // The worker never opens the repository, and the `lang` commands are
+        // how a pinned pack gets installed, which opening the repository
+        // requires.
+        Cmd::PackWorker {
+            name,
+            grammar,
+            tags,
+            grammar_sha256,
+            tags_sha256,
+        } => {
+            let grammar = lang::Pinned {
+                path: &grammar,
+                sha256: &grammar_sha256,
+            };
+            let tags = lang::Pinned {
+                path: &tags,
+                sha256: &tags_sha256,
+            };
+            lang::worker(&name, grammar, tags)?;
+            return Ok(0);
+        }
+        Cmd::Lang { action } => {
+            match action {
+                LangCmd::Add {
+                    name,
+                    grammar,
+                    tags,
+                    extensions,
+                    from,
+                } => print(&lang::add(
+                    &dir,
+                    &lang::AddOptions {
+                        name,
+                        grammar,
+                        tags,
+                        extensions,
+                        from,
+                    },
+                )?)?,
+                LangCmd::Sync { from } => print(&lang::sync(&dir, from.as_deref())?)?,
+                LangCmd::List => print(&lang::list(&dir)?)?,
+            }
+            return Ok(0);
+        }
         other => other,
     };
-    let mut repo = Repo::open(&dir)?;
+    let mut repo = Repo::open_with(&dir, lang::pack_config()?)?;
     let blocked = |v: &Verdict| if v.is_block() { NO } else { 0 };
     Ok(match command {
         Cmd::Index { rev } => {
@@ -325,7 +421,9 @@ fn run(cli: Cli) -> Result<u8> {
             print(&hooks::install(repo.root(), force)?)?;
             0
         }
-        Cmd::Skill { .. } => unreachable!("handled before the repository is opened"),
+        Cmd::Skill { .. } | Cmd::PackWorker { .. } | Cmd::Lang { .. } => {
+            unreachable!("handled before the repository is opened")
+        }
         Cmd::Hook {
             which: HookCmd::PreCommit,
         } => hooks::pre_commit(&mut repo)?,

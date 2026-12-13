@@ -17,7 +17,7 @@ pub struct KotlinAdapter;
 
 impl LanguageAdapter for KotlinAdapter {
     fn language(&self) -> LanguageId {
-        LanguageId("kotlin")
+        LanguageId("kotlin".into())
     }
 
     fn version(&self) -> u32 {
@@ -30,8 +30,8 @@ impl LanguageAdapter for KotlinAdapter {
         path.ends_with(".kt")
     }
 
-    fn extract(&self, file: &SourceFile) -> FileFacts {
-        extract::extract(file.text)
+    fn extract(&self, file: &SourceFile) -> anyhow::Result<FileFacts> {
+        Ok(extract::extract(file.text))
     }
 
     fn resolve(&self, ctx: &FileContext, refs: &[RawRef], index: &SymbolIndex) -> Vec<Edge> {

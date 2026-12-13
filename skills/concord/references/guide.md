@@ -45,6 +45,39 @@ Use `query` with `kind: "resolve"` to see what a pattern matches, `callers` or `
 - **Deletes, renames and moves.** `contract` on a symbol does not cover deleting or renaming it; declare `delete` or `rename`, or hold its class or file with `contract`. A file that goes away needs `delete` or `rename` on the file. A renamed symbol that lands in another file needs a grant on that file too. Renaming a class whose file is renamed with it (always the case in Java) needs the old file declared `rename` or `delete` and the new file `add`.
 - **Modes, links and submodules.** A mode change, a symbolic link and a submodule pointer are changes of their `file:` symbol and are audited like any file. Links and submodules are never parsed as source. With clean/smudge filters, what is committed is what counts.
 - **Destructuring.** `val (a, b) = x`, `for ((a, b) in xs)` and `xs.forEach { (a, b) -> }` are linked to the data class's `componentN()`. When the type is visible in the file (a typed name, a constructor call, the element type of a typed collection) the link is exact; otherwise it is made by name at low confidence, like any call on an unknown receiver.
+- **Containers are held.** A write now also holds its containers, so a file or class held by another agent blocks writes and adds inside it; a new top-level symbol has no known container, so declare its file to be protected.
+
+## Language packs
+
+A language pack adds a language to Concord through a tree-sitter grammar compiled to WebAssembly and a `tags.scm` query. Kotlin and Java keep their hand-written adapters; nothing below changes them.
+
+### How a pack changes the symbols
+
+- Once a pack is pinned and committed, every file with one of its extensions gets symbols keyed `<pack>:<name>` for top-level definitions and `<pack>:<Outer.Inner>#<name>` for members, for example `python:checkout` and `python:Order#total`. Patterns work as for Kotlin: `python:Order#*`.
+- Before that, such a file has only its `file:<path>` symbol. Pinning a pack gives the next indexed tree new symbols in files that already existed.
+- Each definition gets a contract hash (everything outside its body, without the name) and a body hash (the body). `verify` reports a body-only edit as `body` and an edit of the signature as `contract`, as for Kotlin.
+- Python decorators sit outside the definition node, so adding, removing or changing a decorator changes neither hash of the function. Declare such an edit as a `contract` change yourself.
+- Whitespace and comments change no hash.
+- A file the pack cannot parse (too large, a parser error, a timeout, or a grammar that crashes on it) stays at file level, with a warning on standard error. Its `file:` symbol still protects it. The result is cached by the file's content, so the warning appears once and the file is not retried. Size, parser errors and crashes give the same result on every machine; a timeout depends on the machine's load, so another machine (CI running `verify`, say) can find symbols in that file where yours found none and report them as undeclared. To retry, delete `.concord/graph.db`; it is rebuilt on the next call.
+
+### Coarser than Kotlin and Java
+
+- No overload arity: keys carry no parameter list. Two definitions with one name in one container are one symbol whose hashes cover both.
+- No typed receivers: `order.total()` is a reference to any `total`, never to a particular class.
+- Edges are resolved by name and have low confidence. They usually warn rather than block, and the impact closure stops early on them. Declare the symbols you read explicitly instead of relying on the closure.
+
+### When a pin takes effect
+
+- `concord lang add` only edits the work-tree `concord.toml`. The pack is inert until that change is committed on the policy ref (usually `main`); pins on an agent branch are ignored.
+- Every machine then needs the files: `concord lang sync`. A repository that pins a pack which is not installed, or whose cached files no longer match their hashes, is refused, never indexed without the pack.
+- Concord binaries that predate language packs reject a `concord.toml` that has a `[languages]` table. Upgrade every machine before merging a pin.
+- A lease taken on `file:<path>` before the pin still covers the symbols the pack later finds in that file: a write also holds its containers.
+
+### Residual risks
+
+- Whoever can merge into the policy ref can pin any pack, including a custom one from any `https` URL. Review `[languages]` changes like code.
+- A custom pack is trust on first use: `concord lang add` computes and prints the hashes of whatever the URLs served at that moment. Check them against the grammar's release before committing.
+- A grammar runs only inside a `concord pack-worker` child with a wall-clock timeout, but it is still third-party code on your machine.
 
 ## Setup
 
