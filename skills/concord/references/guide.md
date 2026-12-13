@@ -1,22 +1,8 @@
-# Working with Concord
+<!-- concord skill (managed by `concord skill install`) -->
 
-Copy this section into the repository's `AGENTS.md` (or `CLAUDE.md`). It tells coding agents how to coordinate through Concord.
+# Concord reference
 
-## Rules for agents
-
-1. **Declare before you edit.** Call the `declare` tool (or `concord declare intent.json`) with:
-   - `writes`: every symbol you will modify, each tagged `body`, `contract`, `add`, `delete` or `rename`.
-   - `reads`: every function, class or type you will call or use, including the callees of any new code you add.
-   - `base`: the commit your work starts from.
-2. **Act on the verdict.**
-   - `admit`: start. Keep the `lease_id` and `fencing_token`.
-   - `admit_with_warning`: start, and read the reasons. They name the other agent and the dependency path.
-   - `block`: do not edit. Re-plan around the conflict, or declare again with `"queue": true` and wait until `estimated_release`.
-3. **Extend when the scope grows.** Before touching a symbol outside your grant, call `extend` with the extra writes and reads.
-4. **Heartbeat on long tasks.** Call `heartbeat` before the lease's `expires_at`. An expired lease cannot be renewed; declare again.
-5. **Export your lease for git.** Set `CONCORD_LEASE` and `CONCORD_TOKEN` in the environment you commit from. The pre-commit hook rejects a stale token.
-6. **Verify before you request a merge.** Call `verify` with your branch, lease and token. Fix every semantic conflict it reports, then run the tests it lists.
-7. **Release when you are done.** Call `release`, or pass `release: true` to `verify`, once the work is merged or abandoned.
+Details behind the rules in the Concord skill (`SKILL.md`, one directory up).
 
 ## Change kinds
 
@@ -66,7 +52,12 @@ Use `query` with `kind: "resolve"` to see what a pattern matches, `callers` or `
 cargo install --path crates/concord-cli   # installs the `concord` binary
 concord index                             # build the graph for HEAD
 concord hooks install                     # pre-commit and pre-push hooks
+concord skill install                     # this skill, for the agents that work here
 ```
+
+`concord skill install` writes the skill to `.agents/skills/concord/` and `.claude/skills/concord/` at the repository root. `--global` writes to the same directories under your home directory. `--dir <skills-dir>` writes to `<skills-dir>/concord/` instead, for an agent that looks elsewhere. `--agents-md` also puts the rules into the repository's `AGENTS.md`, between `<!-- concord:begin -->` and `<!-- concord:end -->`, for an agent that reads no skills; running it again replaces that block and leaves the rest of the file alone.
+
+The installed files are ordinary files of the work tree. With `strict = true`, declare them (`add` when they are new) before you commit them. A relative `--dir` is taken from the current directory. A file that is already there and does not carry the Concord marker line is kept unless you pass `--force`.
 
 MCP client configuration:
 
